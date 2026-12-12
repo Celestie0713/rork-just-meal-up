@@ -556,12 +556,23 @@ export default function SearchScreen() {
               );}}
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.placesList}
+              ListHeaderComponent={
+                placesSearch.insufficientCredits ? (
+                  <Text style={styles.placesNoticeText}>
+                    AI-powered search is offline right now — showing basic results only.
+                  </Text>
+                ) : undefined
+              }
             />
           ) : placesSearch.data && placesSearch.data.results.length === 0 ? (
             <View style={styles.placesEmpty}>
               <UtensilsCrossed size={40} color={Colors.textLight} />
               <Text style={styles.placesEmptyText}>No places found</Text>
-              <Text style={styles.placesEmptySubtext}>Try a different search</Text>
+              <Text style={styles.placesEmptySubtext}>
+                {placesSearch.insufficientCredits
+                  ? 'AI-powered search is offline right now. Please try again later.'
+                  : 'Try a different search'}
+              </Text>
             </View>
           ) : (
             <View style={styles.placesEmpty}>
@@ -986,6 +997,7 @@ const styles = StyleSheet.create({
   placesEmptyTitle: { fontSize: 20, fontWeight: '800', color: Colors.text, marginTop: 16, textAlign: 'center' },
   placesEmptyText: { fontSize: 16, fontWeight: '600', color: Colors.textLight, marginTop: 12 },
   placesEmptySubtext: { fontSize: 14, color: Colors.textLight, marginTop: 6, textAlign: 'center' },
+  placesNoticeText: { fontSize: 13, color: Colors.textLight, textAlign: 'center', marginBottom: 10 },
 
   placeCard: { backgroundColor: Colors.surface, borderRadius: 16, padding: 16, marginBottom: 10, borderWidth: 1, borderColor: Colors.border },
   placeCardHeader: { flexDirection: 'row', alignItems: 'center' },

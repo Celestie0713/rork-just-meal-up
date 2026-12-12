@@ -28,6 +28,36 @@ function extractErrorStatus(err: unknown): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/** True when the AI gateway rejected the call because the project's credit
+ * balance is empty (402 INSUFFICIENT_BALANCE). Never retried, never recoverable
+ * from inside the app — only the owner can top the balance up. */
+function isInsufficientCreditsError(err: unknown): boolean {
+  if (extractErrorStatus(err) === 402) return true;
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /insufficient.?credits|insufficient_balance/i.test(msg);
+}
+
+/** When the gateway is out of credits, stop asking it until this timestamp.
+ * A short cooldown keeps one 402 from producing a burst of failed-call logs
+ * on every keystroke, while letting search recover automatically a few
+ * minutes after the balance is topped up. */
+let aiCreditsExhaustedUntil = 0;
+const AI_CREDITS_COOLDOWN_MS = 10 * 60 * 1000;
+
+/** Record a handled AI failure. Insufficient-credits arms the cooldown and
+ * logs a single soft line (the app degrades to OpenStreetMap results, so it
+ * is not an error); anything else logs a soft handled-failure line too. */
+function noteAiFailure(err: unknown, label: string): void {
+  if (isInsufficientCreditsError(err)) {
+    aiCreditsExhaustedUntil = Date.now() + AI_CREDITS_COOLDOWN_MS;
+    console.warn(
+      `[Places AI Search] ${label}: AI gateway credits unavailable — using OpenStreetMap results only for now.`
+    );
+  } else {
+    console.warn(`[Places AI Search] ${label} (handled, continuing):`, err);
+  }
+}
+
 /** generateObject with retry: 5xx / 429 / network errors retry with
  * exponential backoff (max 2 retries per gateway guidance); deterministic
  * 4xx failures (401 auth, 402 balance, 413 payload) fail immediately. */
@@ -158,6 +188,9 @@ export interface PlaceResult {
 export interface PlacesSearchResult {
   results: PlaceResult[];
   totalResults: number;
+  /** True when AI search was skipped because the gateway is out of credits —
+   * the list holds OpenStreetMap results only and is thinner than usual. */
+  insufficientCredits: boolean;
 }
 
 interface UserLocation {
@@ -688,9 +721,23 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // Detect whether the query is a brand name (e.g. "donomakase" → Don
   // Omakase). Brand queries run a precision branch search + hard name
   // filtering; dish/other queries keep the broad multi-batch search.
-  const { isBrand, officialName } = isQuoted
-    ? { isBrand: true, officialName: cleanQuery }
-    : await classifyQuery(cleanQuery);
+  // Skip every AI call while the gateway is out of credits — classification,
+  // batches and top-up would each fail with the same 402 and only add noise.
+  const aiAvailable = Date.now() >= aiCreditsExhaustedUntil;
+  if (!aiAvailable) {
+    console.warn('[Places AI Search] AI gateway credits unavailable — searching OpenStreetMap only.');
+  }
+  let isBrand = isQuoted;
+  let officialName = cleanQuery;
+  if (!isQuoted && aiAvailable) {
+    try {
+      const cls = await classifyQuery(cleanQuery);
+      isBrand = cls.isBrand;
+      officialName = cls.officialName;
+    } catch (err) {
+      noteAiFailure(err, 'Query classification failed');
+    }
+  }
 
   // Three lean batches of 10, not fewer bigger ones — 15-place batches
   // overflowed the 6000-token output cap and returned truncated JSON
@@ -713,6 +760,9 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     Promise.all(
       batches.map((batchHint, batchIndex) =>
         (async () => {
+          // A sibling batch (or classification) may have exhausted credits
+          // after this batch was queued — don't send another doomed call.
+          if (Date.now() < aiCreditsExhaustedUntil) return { places: [], countryScope: '' };
           try {
             return await generateObjectWithRetry(`Batch ${batchIndex + 1}`, {
               messages: [
@@ -724,7 +774,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
               schema: PlacesResponseSchema,
             });
           } catch (err) {
-            console.error(`[Places AI Search] Batch ${batchIndex + 1} failed:`, err);
+            noteAiFailure(err, `Batch ${batchIndex + 1} failed`);
             return { places: [], countryScope: '' };
           }
         })()
@@ -810,7 +860,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // leave the list short of the target. Ask the AI for additional distinct
   // places to top the list back up — only runs when there's a shortfall.
   const TARGET_RESULTS = 30;
-  if (final.length < TARGET_RESULTS) {
+  if (final.length < TARGET_RESULTS && Date.now() >= aiCreditsExhaustedUntil) {
     try {
       const excludeNames = new Set(allResults.map((r) => normalizeName(r.place.name)));
       const excludeLine = `Do NOT repeat ANY of these already-provided places: ${[...excludeNames].slice(0, 40).join(', ')}.`;
@@ -837,7 +887,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
       final = deduplicatePlaces([...final, ...topUpOpen]).slice(0, TARGET_RESULTS);
       console.log(`[Places AI Search] Top-up: got ${topUpRes.places.length}, kept ${final.length - before}, final: ${final.length}`);
     } catch (e) {
-      console.log('[Places AI Search] Top-up batch failed:', e);
+      noteAiFailure(e, 'Top-up failed');
     }
   }
 
@@ -847,6 +897,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   return {
     results: final,
     totalResults: final.length,
+    insufficientCredits: Date.now() < aiCreditsExhaustedUntil,
   };
 }
 
@@ -1062,6 +1113,7 @@ export function usePlacesSearch() {
     locationCity: userLocation?.city ?? null,
     locationError,
     locationPermissionDenied,
+    insufficientCredits: data?.insufficientCredits ?? false,
     needsLocationForQuery,
     requestLocationPermission,
     clearResults,
