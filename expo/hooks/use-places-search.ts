@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import { useMutation } from '@tanstack/react-query';
 import { createGateway, generateObject, type ModelMessage } from 'ai';
 import { z } from 'zod';
+import { BACKEND_URL } from '@/constants/backend';
 
 // Toolkit v2 gateway — the v1 compat endpoints (/llm/object) were shut down
 // (410 V1_TOOLKIT_DEPRECATED). Calls authenticate with the project's toolkit
@@ -696,6 +697,74 @@ function deduplicatePlaces(results: PlaceResult[], strict = false): PlaceResult[
   return deduped;
 }
 
+const PLACES_CACHE_ENABLED = BACKEND_URL.length > 0;
+
+/** Location part of the cache key. "Near me" queries bucket coordinates to
+ * a ~55 km grid so everyone in the same city shares one cached result per
+ * query; other queries bucket by the user's country (AI results are
+ * country-scoped) or "global" when no location is known. */
+function placesCacheLoc(query: string, userLocation?: UserLocation | null): string {
+  if (userLocation && isNearMeQuery(query)) {
+    const lat = Math.round(userLocation.latitude * 2) / 2;
+    const lng = Math.round(userLocation.longitude * 2) / 2;
+    return `${lat},${lng}`;
+  }
+  if (userLocation?.country) return userLocation.country.toLowerCase();
+  return 'global';
+}
+
+/** Ask the backend for a cached result for this query + location bucket.
+ * Returns null on any miss or failure — the AI path runs as normal. */
+async function lookupPlacesCache(query: string, loc: string): Promise<PlacesSearchResult | null> {
+  if (!PLACES_CACHE_ENABLED) return null;
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/places-cache?q=${encodeURIComponent(query)}&loc=${encodeURIComponent(loc)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      cached: boolean;
+      result?: { results?: PlaceResult[]; totalResults?: number };
+      ageHours?: number;
+    };
+    if (!data.cached || !data.result?.results?.length) return null;
+    console.log(
+      `[Places Cache] HIT q="${query}" loc=${loc} age=${data.ageHours ?? '?'}h results=${data.result.results.length}`
+    );
+    return {
+      results: data.result.results,
+      totalResults: data.result.totalResults ?? data.result.results.length,
+      insufficientCredits: false,
+    };
+  } catch (e) {
+    console.log('[Places Cache] lookup failed (continuing with AI):', e);
+    return null;
+  }
+}
+
+/** Fire-and-forget store of a fresh AI result so the next searcher (often
+ * the same user) gets it from the cache instead of the gateway. */
+function savePlacesCache(query: string, loc: string, result: PlacesSearchResult): void {
+  if (!PLACES_CACHE_ENABLED) return;
+  fetch(`${BACKEND_URL}/places-cache`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      loc,
+      result: { results: result.results, totalResults: result.totalResults },
+    }),
+  })
+    .then((res) => {
+      if (res.ok) {
+        console.log(`[Places Cache] STORED q="${query}" loc=${loc} results=${result.totalResults}`);
+      } else {
+        console.warn(`[Places Cache] store failed (${res.status})`);
+      }
+    })
+    .catch((e) => console.warn('[Places Cache] store failed (non-fatal):', e));
+}
+
 async function searchPlacesAI(query: string, limit: number = 12, userLocation?: UserLocation | null): Promise<PlacesSearchResult> {
   const nearMe = isNearMeQuery(query);
   const useNearMe = nearMe && !!userLocation;
@@ -717,6 +786,17 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // Strip quotes before passing to the AI
   const cleanQuery = isQuoted ? query.trim().replace(/^["\u201c\u201d]|["\u201c\u201d]$/g, '') : query;
   console.log("[Places AI Search] isQuoted:", isQuoted, "cleanQuery:", cleanQuery);
+
+  // Cache lookup — a fresh cached result for this query + location serves
+  // the list without a single AI call (the main cost saver at scale).
+  // "Near me" queries without a known location search globally, so they
+  // never share cache entries.
+  const cacheLoc = placesCacheLoc(cleanQuery, userLocation);
+  const cacheEligible = !(nearMe && !userLocation);
+  if (cacheEligible) {
+    const cached = await lookupPlacesCache(cleanQuery, cacheLoc);
+    if (cached) return cached;
+  }
 
   // Detect whether the query is a brand name (e.g. "donomakase" → Don
   // Omakase). Brand queries run a precision branch search + hard name
@@ -894,11 +974,17 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   console.log("[Places AI Search] Scope:", scope || "(none)", "food-only:", foodOnly.length, "in-scope:", scoped.length, "after relevance:", relevant.length, "final:", final.length);
   console.log("[Places AI Search] Top results:", final.slice(0, 8).map((f) => f.place.name).join(" | "));
 
-  return {
+  const result: PlacesSearchResult = {
     results: final,
     totalResults: final.length,
+    // Don't cache OSM-only results — they're thinner than a real AI search
+    // and caching them would serve the degraded list for a full day.
     insufficientCredits: Date.now() < aiCreditsExhaustedUntil,
   };
+  if (cacheEligible && result.results.length > 0 && !result.insufficientCredits) {
+    void savePlacesCache(cleanQuery, cacheLoc, result);
+  }
+  return result;
 }
 
 async function reverseGeocodeWeb(latitude: number, longitude: number): Promise<{ city?: string; country?: string }> {

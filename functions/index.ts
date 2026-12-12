@@ -8,8 +8,9 @@
 
 import { GroupStore, CORS_HEADERS } from "./group-store";
 import { MealUpStore } from "./meal-up-store";
+import { PlacesCacheStore } from "./places-cache-store";
 
-export { GroupStore, MealUpStore };
+export { GroupStore, MealUpStore, PlacesCacheStore };
 
 type Env = {
   STRIPE_SECRET_KEY: string;
@@ -172,6 +173,14 @@ export default {
     if (url.pathname === "/meal-ups" || url.pathname.startsWith("/meal-ups/")) {
       const wrapped = new Request(request.url, request);
       wrapped.headers.set("X-Rork-DO-Class", "MealUpStore");
+      wrapped.headers.set("X-Rork-DO-Id", "global");
+      return env.DO.fetch(wrapped);
+    }
+
+    // Places search cache — forwarded to the PlacesCacheStore Durable Object.
+    if (url.pathname === "/places-cache" || url.pathname.startsWith("/places-cache/")) {
+      const wrapped = new Request(request.url, request);
+      wrapped.headers.set("X-Rork-DO-Class", "PlacesCacheStore");
       wrapped.headers.set("X-Rork-DO-Id", "global");
       return env.DO.fetch(wrapped);
     }
