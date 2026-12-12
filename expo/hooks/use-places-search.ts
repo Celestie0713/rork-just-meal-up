@@ -13,8 +13,11 @@ const gateway = createGateway({
   baseURL: `${TOOLKIT_URL}/v2/vercel/v3/ai`,
   apiKey: process.env['EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY'] ?? '',
 });
-/** Fast structured-output model for place search/classification. */
-const PLACES_MODEL_ID = 'google/gemini-3.5-flash';
+/** Fast structured-output model for place search/classification. Flash
+ * Lite is ~4x cheaper than Flash ($0.30/$2.50 vs $1.50/$9 per M tokens)
+ * and the pipeline's own filters (closed-place removal, brand-name and
+ * relevance matching) guard the quality of its output. */
+const PLACES_MODEL_ID = 'google/gemini-3.5-flash-lite';
 
 /** Sleep helper for retry backoff. */
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -98,11 +101,6 @@ const nullableNumber = z.preprocess((v) => {
   if (typeof v === 'number') return v;
   return 0;
 }, z.number());
-const nullableStringArray = z.preprocess((v) => {
-  if (!Array.isArray(v)) return [];
-  return v.map((item) => (item === null || item === undefined ? '' : String(item)));
-}, z.array(z.string()));
-
 const PlaceSchema = z.preprocess(
   (v) => {
     if (typeof v !== 'object' || v === null) return {};
@@ -122,10 +120,10 @@ const PlaceSchema = z.preprocess(
       return v2.map((item: any) => (item === null || item === undefined ? '' : String(item)));
     }, z.array(z.string())),
     cuisineEmoji: nullableString,
-    phoneNumber: z.string().nullable().default(null),
-    website: z.string().nullable().default(null),
-    googleMapsUrl: z.string().nullable().default(null),
-    openingHours: nullableStringArray.nullable().default(null),
+    // Deliberately NOT generated: phoneNumber, website, googleMapsUrl and
+    // openingHours were dropped — the UI never reads them (mapPlaces builds
+    // its own Google Maps URL), and each place's hours array alone cost
+    // hundreds of output tokens at $2.50/M.
     description: nullableString,
     matchScore: nullableNumber,
     closed: z.preprocess((v2) => {
@@ -255,7 +253,6 @@ For each place provide:
 - priceLevel: 1-4 budget to fine dining (0 if unknown)
 - placeType: array like ["restaurant", "indian", "curry"]
 - cuisineEmoji: single emoji
-- googleMapsUrl: "https://www.google.com/maps/search/?api=1&query=NAME+CITY+COUNTRY"
 - description: ONE short sentence (max ~15 words)
 - matchScore: 0-100 relevance to query
 - closed: true if the place is PERMANENTLY closed/out of business, otherwise false`;

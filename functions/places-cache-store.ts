@@ -25,9 +25,10 @@ type Env = {
   DO: Fetcher;
 };
 
-/** How long a cached search result stays fresh. Places change slowly;
- *  24h keeps "closed down" risk low while capturing most repeat queries. */
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+/** How long a cached search result stays fresh. Places change slowly —
+ *  72h captures most repeat queries while keeping "permanently closed"
+ *  risk acceptable (the AI-side closed filter also drops those on refresh). */
+const CACHE_TTL_MS = 72 * 60 * 60 * 1000;
 
 /** Swept on every write: entries older than this are deleted outright. */
 const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
