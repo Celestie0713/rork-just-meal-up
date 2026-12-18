@@ -182,6 +182,9 @@ export interface PlaceResult {
   };
   description: string;
   matchScore: number;
+  /** Straight-line km from the user, set at search time when their
+   * location is known. Display recomputes from live coords. */
+  distanceKm?: number;
 }
 
 export interface PlacesSearchResult {
@@ -192,7 +195,7 @@ export interface PlacesSearchResult {
   insufficientCredits: boolean;
 }
 
-interface UserLocation {
+export interface UserLocation {
   latitude: number;
   longitude: number;
   city?: string;
@@ -701,12 +704,14 @@ const PLACES_CACHE_ENABLED = BACKEND_URL.length > 0;
  * query; other queries bucket by the user's country (AI results are
  * country-scoped) or "global" when no location is known. */
 function placesCacheLoc(query: string, userLocation?: UserLocation | null): string {
-  if (userLocation && isNearMeQuery(query)) {
+  // Every search now includes location-specific nearby places, so the key
+  // buckets coordinates (~55 km grid) whenever location is known — users in
+  // the same city share entries; different cities never collide.
+  if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
     return `${lat},${lng}`;
   }
-  if (userLocation?.country) return userLocation.country.toLowerCase();
   return 'global';
 }
 
@@ -761,6 +766,130 @@ function savePlacesCache(query: string, loc: string, result: PlacesSearchResult)
     })
     .catch((e) => console.warn('[Places Cache] store failed (non-fatal):', e));
 }
+
+/** Human label for a distance: metres under 1 km, one-decimal km above. */
+export function formatDistanceKm(d: number): string {
+  if (!Number.isFinite(d) || d < 0) return '';
+  if (d < 1) return `${Math.round(d * 1000)} m`;
+  if (d < 20) return `${d.toFixed(1)} km`;
+  return `${Math.round(d)} km`;
+}
+
+/** Straight-line distance in km between two coordinates. */
+export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+/** How far away a result is from the user, or null when either side is
+ * unknown. (0,0) entries are hallucinated/garbage and report null. */
+function resultDistanceKm(r: PlaceResult, loc: UserLocation): number | null {
+  if (!r.place.latitude && !r.place.longitude) return null;
+  if (r.place.latitude === 0 && r.place.longitude === 0) return null;
+  return haversineKm(loc.latitude, loc.longitude, r.place.latitude, r.place.longitude);
+}
+
+const OVERPASS_EMOJI: Record<string, string> = {
+  restaurant: '🍽️', fast_food: '🍔', cafe: '☕', pub: '🍺', bar: '🍸',
+  food_court: '🍜', biergarten: '🍺', ice_cream: '🍦',
+};
+
+interface OverpassElement {
+  type: string;
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat: number; lon: number };
+  tags?: Record<string, string>;
+}
+
+/** REAL nearby places from OpenStreetMap (Overpass API): every named
+ * food/drink amenity within `radiusKm` of the user's exact coordinates.
+ * Free, no API key, and the coordinates are surveyed — not AI guesses.
+ * matchScore falls off with distance so the closest places rank highest. */
+/** Public Overpass instances, tried in order — the main one is often at
+ * capacity, and the mirrors independently fail now and then. */
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+];
+
+async function searchOverpassNearby(lat: number, lng: number, radiusKm: number): Promise<PlaceResult[]> {
+  const amenityRe = '^(restaurant|cafe|fast_food|food_court|bar|pub|biergarten|ice_cream)$';
+  const q = `[out:json][timeout:25];
+(
+  node["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  way["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  relation["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
+);
+out body center 60;`;
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const asAny = AbortSignal as any;
+      const signal = typeof asAny?.timeout === 'function' ? asAny.timeout(20000) : undefined;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(q)}`,
+        signal,
+      });
+      if (!res.ok) {
+        console.log('[Places Overpass]', endpoint, 'HTTP', res.status);
+        continue; // next mirror
+      }
+      const data = (await res.json()) as { elements?: OverpassElement[] };
+    const results: PlaceResult[] = [];
+    for (const el of data.elements ?? []) {
+      const tags = el.tags ?? {};
+      const name = tags.name?.trim();
+      const c = el.type === 'node' ? { lat: el.lat, lon: el.lon } : el.center;
+      if (!name || !c?.lat || !c?.lon) continue;
+      if (/\(closed\)|permanently closed/i.test(name)) continue;
+      if (Object.keys(tags).some((k) => k.startsWith('disused:') || k === 'closed')) continue;
+      const dKm = haversineKm(lat, lng, c.lat, c.lon);
+      const cuisine = (tags.cuisine ?? '').split(';').filter(Boolean).slice(0, 2);
+      const amenity = tags.amenity ?? 'restaurant';
+      results.push({
+        place: {
+          id: `osm-nearby-${el.type}-${el.id}`,
+          name,
+          address: tags['addr:suburb'] || tags['addr:street'] || '',
+          city: tags['addr:city'] || '',
+          country: tags['addr:country'] || '',
+          latitude: c.lat,
+          longitude: c.lon,
+          rating: 0,
+          priceLevel: 0,
+          placeType: [amenity, ...cuisine],
+          cuisineEmoji: OVERPASS_EMOJI[amenity] || '🍽️',
+          googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${c.lat},${c.lon}`)}`,
+        },
+        description:
+          dKm < 1
+            ? 'Just around the corner from you — real place from OpenStreetMap.'
+            : `About ${dKm.toFixed(1)} km from you — real place from OpenStreetMap.`,
+        matchScore: Math.max(55, 95 - Math.round(dKm)),
+        distanceKm: dKm,
+      });
+    }
+      console.log('[Places Overpass] Real nearby results:', results.length, 'from', endpoint);
+      return results;
+    } catch (e) {
+      console.log('[Places Overpass]', endpoint, 'failed (trying next):', e);
+    }
+  }
+  console.log('[Places Overpass] All mirrors failed — continuing without nearby results');
+  return [];
+}
+
+const NEARBY_RADIUS_KM = 30;
 
 async function searchPlacesAI(query: string, limit: number = 12, userLocation?: UserLocation | null): Promise<PlacesSearchResult> {
   const nearMe = isNearMeQuery(query);
@@ -857,7 +986,13 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
         })()
       )
     ),
-    searchNominatim(officialName, userLocation),
+    // Real OSM data first (exact coordinates), then AI guesses.
+    Promise.all([
+      searchNominatim(officialName, userLocation),
+      userLocation
+        ? searchOverpassNearby(userLocation.latitude, userLocation.longitude, NEARBY_RADIUS_KM)
+        : Promise.resolve([] as PlaceResult[]),
+    ]).then(([nominatim, nearby]) => [...nearby, ...nominatim]),
   ]);
 
   let index = 0;
@@ -966,6 +1101,20 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     } catch (e) {
       noteAiFailure(e, 'Top-up failed');
     }
+  }
+
+  // Nearby-first: a "near me" search with known coordinates keeps only
+  // places genuinely within NEARBY_RADIUS_KM, closest first. If the strict
+  // radius leaves the list nearly empty, backfill with the best of the
+  // rest so the user still gets useful results.
+  if (nearMe && userLocation && final.length > 0) {
+    for (const r of final) r.distanceKm = resultDistanceKm(r, userLocation) ?? undefined;
+    const inRadius = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM);
+    const far = final.filter((r) => r.distanceKm === undefined || r.distanceKm > NEARBY_RADIUS_KM);
+    final = inRadius.length >= 5
+      ? inRadius
+      : [...inRadius, ...far].slice(0, Math.max(5, inRadius.length));
+    final.sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9));
   }
 
   console.log("[Places AI Search] Scope:", scope || "(none)", "food-only:", foodOnly.length, "in-scope:", scoped.length, "after relevance:", relevant.length, "final:", final.length);
@@ -1193,6 +1342,7 @@ export function usePlacesSearch() {
     search,
     locationReady,
     locationDetected: userLocation !== null,
+    locationCoords: userLocation,
     locationCity: userLocation?.city ?? null,
     locationError,
     locationPermissionDenied,

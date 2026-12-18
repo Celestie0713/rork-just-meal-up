@@ -11,7 +11,7 @@ import { distanceMiles } from '@/utils/distance';
 import { useNotifications } from '@/hooks/use-notifications';
 import { useChat } from '@/hooks/use-chat';
 import { useFavorites } from '@/hooks/use-favorites';
-import { usePlacesSearch } from '@/hooks/use-places-search';
+import { usePlacesSearch, haversineKm, formatDistanceKm } from '@/hooks/use-places-search';
 import type { PlaceResult } from '@/hooks/use-places-search';
 
 import { Colors } from '@/constants/colors';
@@ -479,6 +479,14 @@ export default function SearchScreen() {
               keyExtractor={(item) => item.place.id}
               renderItem={({ item }) => {
                 const isInPicker = pickerPlaces.some((p) => p.id === item.place.id);
+                // Real straight-line distance from the user's live coords —
+                // works for cached results too (coords are stored per place).
+                const loc = placesSearch.locationCoords;
+                const hasCoords = item.place.latitude !== 0 || item.place.longitude !== 0;
+                const dist = loc && hasCoords
+                  ? haversineKm(loc.latitude, loc.longitude, item.place.latitude, item.place.longitude)
+                  : null;
+                const distLabel = dist != null ? ` \u00b7 ${formatDistanceKm(dist)} away` : '';
                 return (
                 <TouchableOpacity
                   style={[styles.placeCard, pickerMode && isInPicker && styles.placeCardInPicker]}
@@ -490,7 +498,7 @@ export default function SearchScreen() {
                     <View style={styles.placeCardInfo}>
                       <Text style={styles.placeCardName} numberOfLines={1}>{item.place.name}</Text>
                       <View style={styles.placeCardLocationRow}>
-                        <MapPin size={12} color={Colors.textLight} /><Text style={styles.placeCardLocationText} numberOfLines={1}>{item.place.city}{item.place.country ? `, ${item.place.country}` : ''}</Text>
+                        <MapPin size={12} color={Colors.textLight} /><Text style={styles.placeCardLocationText} numberOfLines={1}>{item.place.city}{item.place.country ? `, ${item.place.country}` : ''}{distLabel}</Text>
                       </View>
                     </View>
                     {item.place.rating > 0 && (
