@@ -308,9 +308,19 @@ interface NominatimHit {
 /** Real place lookup via OpenStreetMap (Nominatim). Catches actual mapped
  * branches of a brand even when the AI doesn't know it — these are REAL
  * places, so they are merged ahead of AI-generated results. */
-async function searchNominatim(query: string, userLocation?: UserLocation | null): Promise<PlaceResult[]> {
+async function fetchNominatim(
+  query: string,
+  userLocation: UserLocation | null | undefined,
+  bounded: boolean
+): Promise<PlaceResult[]> {
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=25&addressdetails=1&extratags=1`;
+    let url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=25&addressdetails=1&extratags=1`;
+    if (bounded && userLocation) {
+      // Restrict to a ~110 km box around the user — approximately their
+      // state/region — so Nominatim hits are actually local.
+      const d = 1.0;
+      url += `&viewbox=${(userLocation.longitude - d).toFixed(4)},${(userLocation.latitude + d).toFixed(4)},${(userLocation.longitude + d).toFixed(4)},${(userLocation.latitude - d).toFixed(4)}&bounded=1`;
+    }
     const res = await fetch(url, {
       headers: { 'Accept-Language': 'en', 'User-Agent': 'JustMealUp/1.0 (places search)' },
     });
@@ -376,6 +386,19 @@ async function searchNominatim(query: string, userLocation?: UserLocation | null
     console.log('[Places Nominatim] Failed:', e);
     return [];
   }
+}
+
+/** Nominatim search anchored to where the user is: try a bounded box
+ * around their location first (~same state); only widen to the whole
+ * country when the local box has too few matches. */
+async function searchNominatim(query: string, userLocation?: UserLocation | null): Promise<PlaceResult[]> {
+  if (!userLocation) return fetchNominatim(query, null, false);
+  const local = await fetchNominatim(query, userLocation, true);
+  if (local.length >= 5) return local;
+  console.log('[Places Nominatim] Only', local.length, 'in-area hits — widening beyond the local area');
+  const wider = await fetchNominatim(query, userLocation, false);
+  const seen = new Set(local.map((r) => r.place.id));
+  return [...local, ...wider.filter((r) => !seen.has(r.place.id))];
 }
 
 const STOP_WORDS = new Set([
@@ -901,7 +924,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   if (useNearMe && userLocation) {
     locationContext = `\n\nThe user said "near me" and is at lat ${userLocation.latitude}, lon ${userLocation.longitude}${userLocation.city ? `, in ${userLocation.city}` : ''}${userLocation.country ? `, ${userLocation.country}` : ''}. Return restaurants close to these coordinates.`;
   } else if (useCountryBias && userLocation) {
-    locationContext = `\n\nUser is in ${userLocation.country}${userLocation.city ? ` (near ${userLocation.city})` : ''}. If the query does NOT mention a different country/city, ONLY return places in ${userLocation.country}. If it explicitly mentions another location, use that instead. Search across the ENTIRE country, not just the user's city.`;
+    locationContext = `\n\nUser is in ${userLocation.country}${userLocation.city ? ` (in ${userLocation.city})` : ''}. If the query does NOT mention a different country/city, ONLY return places in ${userLocation.country}. If it explicitly mentions another location, use that instead. PRIORITIZE PROXIMITY: first places in or around ${userLocation.city || 'the user\'s area'}, then the rest of the user's state/region — include places farther away only when nearby ones run out.`;
   } else {
     locationContext = '\n\nSearch globally. If the query mentions a location, use it. Otherwise return the most famous/relevant places worldwide.';
   }
@@ -1103,18 +1126,23 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     }
   }
 
-  // Nearby-first: a "near me" search with known coordinates keeps only
-  // places genuinely within NEARBY_RADIUS_KM, closest first. If the strict
-  // radius leaves the list nearly empty, backfill with the best of the
-  // rest so the user still gets useful results.
-  if (nearMe && userLocation && final.length > 0) {
+  // Location-first ordering for EVERY search when coordinates are known:
+  // nearest first (within 30 km), then the rest of the user's region
+  // (~same state, 150 km), and farther places only as backfill — dropped
+  // entirely once the local tiers fill the list.
+  if (userLocation && final.length > 0) {
     for (const r of final) r.distanceKm = resultDistanceKm(r, userLocation) ?? undefined;
-    const inRadius = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM);
-    const far = final.filter((r) => r.distanceKm === undefined || r.distanceKm > NEARBY_RADIUS_KM);
-    final = inRadius.length >= 5
-      ? inRadius
-      : [...inRadius, ...far].slice(0, Math.max(5, inRadius.length));
-    final.sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9));
+    const REGION_KM = 150;
+    const byDistance = (a: PlaceResult, b: PlaceResult) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9);
+    const byScore = (a: PlaceResult, b: PlaceResult) => b.matchScore - a.matchScore;
+    const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
+    const region = final.filter((r) => r.distanceKm !== undefined && r.distanceKm > NEARBY_RADIUS_KM && r.distanceKm <= REGION_KM).sort(byDistance);
+    const farther = final.filter((r) => r.distanceKm === undefined || r.distanceKm > REGION_KM).sort(byScore);
+    const localCount = near.length + region.length;
+    final = localCount >= 10
+      ? [...near, ...region]
+      : [...near, ...region, ...farther].slice(0, Math.max(10, localCount));
+    console.log(`[Places AI Search] Location tiers — near(<=30km): ${near.length}, region(<=150km): ${region.length}, farther kept: ${final.length - localCount}`);
   }
 
   console.log("[Places AI Search] Scope:", scope || "(none)", "food-only:", foodOnly.length, "in-scope:", scoped.length, "after relevance:", relevant.length, "final:", final.length);
