@@ -622,7 +622,7 @@ const styles = StyleSheet.create({
     height: '100%',
   },
   modalGroupImageOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: 'rgba(0,0,0,0.15)',
   },
   modalBadge: {

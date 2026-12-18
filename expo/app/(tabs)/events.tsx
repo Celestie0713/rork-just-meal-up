@@ -391,7 +391,7 @@ export default function EventsScreen() {
             refreshControl={
               <RefreshControl
                 refreshing={mealUpsRefetching}
-                onRefresh={refetchMealUps}
+                onRefresh={() => { void refetchMealUps(); }}
                 tintColor="#FF6B35"
                 colors={['#FF6B35']}
               />
@@ -423,7 +423,7 @@ export default function EventsScreen() {
           refreshControl={
             <RefreshControl
               refreshing={groupsRefetching}
-              onRefresh={refetchGroups}
+              onRefresh={() => { void refetchGroups(); }}
               tintColor="#FF6B35"
               colors={['#FF6B35']}
             />
