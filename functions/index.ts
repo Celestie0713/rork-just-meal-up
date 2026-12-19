@@ -9,11 +9,14 @@
 import { GroupStore, CORS_HEADERS } from "./group-store";
 import { MealUpStore } from "./meal-up-store";
 import { PlacesCacheStore } from "./places-cache-store";
+import { PlacesQuotaStore } from "./places-quota-store";
 
-export { GroupStore, MealUpStore, PlacesCacheStore };
+export { GroupStore, MealUpStore, PlacesCacheStore, PlacesQuotaStore };
 
 type Env = {
   STRIPE_SECRET_KEY: string;
+  EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY: string;
+  EXPO_PUBLIC_TOOLKIT_URL?: string;
   DO: Fetcher;
 };
 
@@ -173,6 +176,78 @@ export default {
     if (url.pathname === "/meal-ups" || url.pathname.startsWith("/meal-ups/")) {
       const wrapped = new Request(request.url, request);
       wrapped.headers.set("X-Rork-DO-Class", "MealUpStore");
+      wrapped.headers.set("X-Rork-DO-Id", "global");
+      return env.DO.fetch(wrapped);
+    }
+
+    // Places AI proxy — the app's AI place-search requests come here so the
+    // secret gateway key stays on the server and every call is counted
+    // against the device's daily budget. Cache hits never arrive (the app
+    // checks PlacesCacheStore first), and budget-exhausted devices get 429.
+    if (url.pathname === "/places-ai" && request.method === "POST") {
+      try {
+        const payload = (await request.json()) as { url?: string; body?: string; deviceId?: string };
+        const toolkitHost = env.EXPO_PUBLIC_TOOLKIT_URL
+          ? new URL(env.EXPO_PUBLIC_TOOLKIT_URL).host
+          : "toolkit.rork.com";
+        const target = payload.url ? new URL(payload.url) : null;
+        if (!target || (target.host !== toolkitHost && target.host !== "toolkit.rork.com")) {
+          return Response.json({ error: "invalid target" }, { status: 400, headers: CORS });
+        }
+
+        const quotaWrapped = new Request(`https://do.internal/places-quota/check`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceId: payload.deviceId ?? "unknown" }),
+        });
+        quotaWrapped.headers.set("X-Rork-DO-Class", "PlacesQuotaStore");
+        quotaWrapped.headers.set("X-Rork-DO-Id", "global");
+        const quota = (await (await env.DO.fetch(quotaWrapped)).json()) as {
+          allowed: boolean;
+          count: number;
+          limit: number;
+        };
+        if (!quota.allowed) {
+          console.log(`places-ai: device quota exhausted (${quota.count}/${quota.limit})`);
+          return Response.json(
+            { error: "daily_ai_quota_exceeded", count: quota.count, limit: quota.limit },
+            { status: 429, headers: CORS },
+          );
+        }
+
+        const upstream = await fetch(target.toString(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY}`,
+          },
+          body: payload.body ?? "",
+        });
+        // Pass the upstream status through untouched — the client already
+        // handles 402 (no credits), 429 (rate limit) and 5xx.
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: {
+            "Content-Type": upstream.headers.get("content-type") ?? "application/json",
+            ...CORS,
+          },
+        });
+      } catch (e) {
+        console.error("places-ai proxy error:", e);
+        return Response.json(
+          { error: e instanceof Error ? e.message : "proxy error" },
+          { status: 502, headers: CORS },
+        );
+      }
+    }
+
+    // Places AI quota status — GET /places-ai-quota?device=<id>, no count.
+    if (url.pathname === "/places-ai-quota" && request.method === "GET") {
+      const device = url.searchParams.get("device") ?? "";
+      const wrapped = new Request(`https://do.internal/places-quota?device=${encodeURIComponent(device)}`, {
+        method: "GET",
+      });
+      wrapped.headers.set("X-Rork-DO-Class", "PlacesQuotaStore");
       wrapped.headers.set("X-Rork-DO-Id", "global");
       return env.DO.fetch(wrapped);
     }

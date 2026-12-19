@@ -8,10 +8,13 @@ import { BACKEND_URL } from '@/constants/backend';
 // Toolkit v2 gateway — the v1 compat endpoints (/llm/object) were shut down
 // (410 V1_TOOLKIT_DEPRECATED). Calls authenticate with the project's toolkit
 // secret on native; on web the build runtime injects a delegated token.
+
 const TOOLKIT_URL = process.env['EXPO_PUBLIC_TOOLKIT_URL'] ?? 'https://toolkit.rork.com';
 const gateway = createGateway({
   baseURL: `${TOOLKIT_URL}/v2/vercel/v3/ai`,
-  apiKey: process.env['EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY'] ?? '',
+  // Every AI request is proxied through our backend: it counts against the
+  // device's daily AI budget and attaches the secret key server-side.
+  fetch: proxyFetch,
 });
 /** Fast structured-output model for place search/classification. Flash
  * Lite is ~4x cheaper than Flash ($0.30/$2.50 vs $1.50/$9 per M tokens)
@@ -48,6 +51,68 @@ function isInsufficientCreditsError(err: unknown): boolean {
 let aiCreditsExhaustedUntil = 0;
 const AI_CREDITS_COOLDOWN_MS = 10 * 60 * 1000;
 
+/** When the server says this device's daily AI budget is spent, stop
+ * asking until it resets (the server resets at midnight Pacific; a 2-hour
+ * client cooldown lines up closely enough and self-heals). */
+let aiQuotaExhaustedUntil = 0;
+const AI_QUOTA_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+
+/** True when no AI call should be attempted right now — the gateway is out
+ * of credits, or this device has used its daily AI budget. */
+function aiBlocked(): boolean {
+  return Date.now() < aiCreditsExhaustedUntil || Date.now() < aiQuotaExhaustedUntil;
+}
+
+/** Stable per-install device id — the server's daily AI budget is per
+ * device (the app has no server-side accounts). */
+const DEVICE_ID_KEY = 'places_device_id';
+let deviceIdCache: string | null = null;
+async function getDeviceId(): Promise<string> {
+  if (deviceIdCache) return deviceIdCache;
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    let id = await AsyncStorage.getItem(DEVICE_ID_KEY);
+    if (!id) {
+      id = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+      await AsyncStorage.setItem(DEVICE_ID_KEY, id);
+    }
+    deviceIdCache = id;
+    return id;
+  } catch (e) {
+    console.log('[Places AI Search] Device id unavailable (using anonymous):', e);
+    return 'unknown-device';
+  }
+}
+
+/** Custom fetch for the AI SDK: instead of calling the gateway directly
+ * (which would need the secret key inside the app), every request is
+ * proxied through our backend — it counts the call against the device's
+ * daily AI budget and attaches the key server-side. */
+async function proxyFetch(url: URL | RequestInfo, init?: RequestInit): Promise<Response> {
+  if (!BACKEND_URL) return fetch(url, init);
+  try {
+    const body = typeof init?.body === 'string' ? init.body : '';
+    const res = await fetch(`${BACKEND_URL}/places-ai`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: String(url), body, deviceId: await getDeviceId() }),
+    });
+    if (res.status === 429) {
+      aiQuotaExhaustedUntil = Date.now() + AI_QUOTA_COOLDOWN_MS;
+      console.warn('[Places AI Search] Daily AI budget for this device is used up — OpenStreetMap results only for now.');
+    }
+    const text = await res.text();
+    return new Response(text, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: { 'Content-Type': res.headers.get('content-type') ?? 'application/json' },
+    });
+  } catch (e) {
+    console.warn('[Places AI Search] AI proxy fetch failed (handled):', e);
+    throw e instanceof Error ? e : new Error(String(e));
+  }
+}
+
 /** Record a handled AI failure. Insufficient-credits arms the cooldown and
  * logs a single soft line (the app degrades to OpenStreetMap results, so it
  * is not an error); anything else logs a soft handled-failure line too. */
@@ -82,7 +147,8 @@ async function generateObjectWithRetry<T extends z.ZodType>(
       lastError = err;
       const status = extractErrorStatus(err);
       const retryable = status === undefined || status === 429 || status >= 500;
-      if (attempt === 2 || !retryable) throw err;
+      // A quota 429 is deterministic for today — never retry it.
+      if (attempt === 2 || !retryable || Date.now() < aiQuotaExhaustedUntil) throw err;
       const delayMs = 1000 * 2 ** attempt;
       console.warn(`[Places AI Search] ${label} failed (attempt ${attempt + 1}, status ${status ?? 'network'}), retrying in ${delayMs}ms`);
       await sleep(delayMs);
@@ -193,6 +259,9 @@ export interface PlacesSearchResult {
   /** True when AI search was skipped because the gateway is out of credits —
    * the list holds OpenStreetMap results only and is thinner than usual. */
   insufficientCredits: boolean;
+  /** True when this device hit its daily AI request budget — same degraded
+   * list, but it self-heals at the daily reset. */
+  quotaExceeded: boolean;
 }
 
 export interface UserLocation {
@@ -760,6 +829,7 @@ async function lookupPlacesCache(query: string, loc: string): Promise<PlacesSear
       results: data.result.results,
       totalResults: data.result.totalResults ?? data.result.results.length,
       insufficientCredits: false,
+      quotaExceeded: false,
     };
   } catch (e) {
     console.log('[Places Cache] lookup failed (continuing with AI):', e);
@@ -952,7 +1022,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // filtering; dish/other queries keep the broad multi-batch search.
   // Skip every AI call while the gateway is out of credits — classification,
   // batches and top-up would each fail with the same 402 and only add noise.
-  const aiAvailable = Date.now() >= aiCreditsExhaustedUntil;
+  const aiAvailable = !aiBlocked();
   if (!aiAvailable) {
     console.warn('[Places AI Search] AI gateway credits unavailable — searching OpenStreetMap only.');
   }
@@ -991,7 +1061,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
         (async () => {
           // A sibling batch (or classification) may have exhausted credits
           // after this batch was queued — don't send another doomed call.
-          if (Date.now() < aiCreditsExhaustedUntil) return { places: [], countryScope: '' };
+          if (aiBlocked()) return { places: [], countryScope: '' };
           try {
             return await generateObjectWithRetry(`Batch ${batchIndex + 1}`, {
               messages: [
@@ -1095,7 +1165,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // leave the list short of the target. Ask the AI for additional distinct
   // places to top the list back up — only runs when there's a shortfall.
   const TARGET_RESULTS = 30;
-  if (final.length < TARGET_RESULTS && Date.now() >= aiCreditsExhaustedUntil) {
+  if (final.length < TARGET_RESULTS && !aiBlocked()) {
     try {
       const excludeNames = new Set(allResults.map((r) => normalizeName(r.place.name)));
       const excludeLine = `Do NOT repeat ANY of these already-provided places: ${[...excludeNames].slice(0, 40).join(', ')}.`;
@@ -1154,6 +1224,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     // Don't cache OSM-only results — they're thinner than a real AI search
     // and caching them would serve the degraded list for a full day.
     insufficientCredits: Date.now() < aiCreditsExhaustedUntil,
+    quotaExceeded: Date.now() < aiQuotaExhaustedUntil,
   };
   if (cacheEligible && result.results.length > 0 && !result.insufficientCredits) {
     void savePlacesCache(cleanQuery, cacheLoc, result);
@@ -1375,6 +1446,7 @@ export function usePlacesSearch() {
     locationError,
     locationPermissionDenied,
     insufficientCredits: data?.insufficientCredits ?? false,
+    quotaExceeded: data?.quotaExceeded ?? false,
     needsLocationForQuery,
     requestLocationPermission,
     clearResults,

@@ -565,7 +565,11 @@ export default function SearchScreen() {
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.placesList}
               ListHeaderComponent={
-                placesSearch.insufficientCredits ? (
+                placesSearch.quotaExceeded ? (
+                  <Text style={styles.placesNoticeText}>
+                    You've reached today's fresh AI search limit — showing nearby results. Fresh AI search returns tomorrow.
+                  </Text>
+                ) : placesSearch.insufficientCredits ? (
                   <Text style={styles.placesNoticeText}>
                     AI-powered search is offline right now — showing basic results only.
                   </Text>
@@ -577,7 +581,9 @@ export default function SearchScreen() {
               <UtensilsCrossed size={40} color={Colors.textLight} />
               <Text style={styles.placesEmptyText}>No places found</Text>
               <Text style={styles.placesEmptySubtext}>
-                {placesSearch.insufficientCredits
+                {placesSearch.quotaExceeded
+                  ? "You've reached today's fresh AI search limit. Fresh AI search returns tomorrow — nearby results still work."
+                  : placesSearch.insufficientCredits
                   ? 'AI-powered search is offline right now. Please try again later.'
                   : 'Try a different search'}
               </Text>
