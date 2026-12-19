@@ -784,21 +784,15 @@ function countriesMatch(a: string, b: string): boolean {
   return COUNTRY_ALIASES.some((group) => group.includes(na) && group.includes(nb));
 }
 
-/** True when EVERY meaningful query token appears in the place's name,
- * types, or description — drops results that are unrelated to the search. */
-function isRelevantToQuery(place: PlaceResult, tokens: string[]): boolean {
+/** True when ANY meaningful query token appears in the place's name,
+ * types, or description. For dish queries ("roti canai") this is the right
+ * strictness: a mamak stall near you IS a relevant result even when its
+ * name never says "roti" — requiring EVERY token is what used to wipe out
+ * all the real nearby places and leave only far-famous AI entries. */
+function isAnyTokenRelevant(place: PlaceResult, tokens: string[]): boolean {
   if (tokens.length === 0) return true;
   const text = placeSearchText(place);
-  return tokens.every((t) => textHasToken(text, t));
-}
-
-/** True when at least half the query tokens appear — backfill when the
- * strict filter would leave a dish/other search nearly empty. */
-function isPartiallyRelevantToQuery(place: PlaceResult, tokens: string[]): boolean {
-  if (tokens.length === 0) return true;
-  const text = placeSearchText(place);
-  const matched = tokens.filter((t) => textHasToken(text, t)).length;
-  return matched >= Math.max(1, Math.ceil(tokens.length / 2));
+  return tokens.some((t) => textHasToken(text, t));
 }
 
 function deduplicatePlaces(results: PlaceResult[], strict = false): PlaceResult[] {
@@ -826,12 +820,14 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   // Every search now includes location-specific nearby places, so the key
   // buckets coordinates (~55 km grid) whenever location is known — users in
   // the same city share entries; different cities never collide.
+  // "v3:" version prefix — bumped when result quality changed, so stale
+  // (pre-fix) entries are never served and get pruned server-side.
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `${lat},${lng}`;
+    return `v3:${lat},${lng}`;
   }
-  return 'global';
+  return 'v3:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -928,10 +924,6 @@ interface OverpassElement {
   tags?: Record<string, string>;
 }
 
-/** REAL nearby places from OpenStreetMap (Overpass API): every named
- * food/drink amenity within `radiusKm` of the user's exact coordinates.
- * Free, no API key, and the coordinates are surveyed — not AI guesses.
- * matchScore falls off with distance so the closest places rank highest. */
 /** Public Overpass instances, tried in order — the main one is often at
  * capacity, and the mirrors independently fail now and then. */
 const OVERPASS_ENDPOINTS = [
@@ -940,13 +932,33 @@ const OVERPASS_ENDPOINTS = [
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
-async function searchOverpassNearby(lat: number, lng: number, radiusKm: number): Promise<PlaceResult[]> {
+/** REAL nearby places from OpenStreetMap (Overpass API): named food/drink
+ * amenities within `radiusKm` of the user's exact coordinates. Free, no
+ * API key, and the coordinates are surveyed — not AI guesses. With
+ * `nameRegex`, only places whose NAME or CUISINE tag matches the regex
+ * (case-insensitive) are returned — real dish/brand matches, e.g.
+ * "roti|canai" finds actual roti canai stalls near the user. */
+async function searchOverpassFood(
+  lat: number,
+  lng: number,
+  radiusKm: number,
+  opts?: { nameRegex?: string; idPrefix?: string; scoreBase?: number },
+): Promise<PlaceResult[]> {
   const amenityRe = '^(restaurant|cafe|fast_food|food_court|bar|pub|biergarten|ice_cream)$';
+  const nameFilter = opts?.nameRegex ? `["name"~"${opts.nameRegex}",i]` : '["name"]';
+  const cuisineFilter = opts?.nameRegex ? `["cuisine"~"${opts.nameRegex}",i]` : '';
+  const prefix = opts?.idPrefix ?? 'osm-nearby';
   const q = `[out:json][timeout:25];
 (
-  node["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
-  way["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
-  relation["amenity"~"${amenityRe}"]["name"](around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  node["amenity"~"${amenityRe}"]${nameFilter}(around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  way["amenity"~"${amenityRe}"]${nameFilter}(around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  relation["amenity"~"${amenityRe}"]${nameFilter}(around:${Math.round(radiusKm * 1000)},${lat},${lng});${
+    cuisineFilter
+      ? `
+  node["amenity"~"${amenityRe}"]${cuisineFilter}(around:${Math.round(radiusKm * 1000)},${lat},${lng});
+  way["amenity"~"${amenityRe}"]${cuisineFilter}(around:${Math.round(radiusKm * 1000)},${lat},${lng});`
+      : ''
+  }
 );
 out body center 60;`;
 
@@ -978,7 +990,7 @@ out body center 60;`;
       const amenity = tags.amenity ?? 'restaurant';
       results.push({
         place: {
-          id: `osm-nearby-${el.type}-${el.id}`,
+          id: `${prefix}-${el.type}-${el.id}`,
           name,
           address: tags['addr:suburb'] || tags['addr:street'] || '',
           city: tags['addr:city'] || '',
@@ -995,11 +1007,11 @@ out body center 60;`;
           dKm < 1
             ? 'Just around the corner from you — real place from OpenStreetMap.'
             : `About ${dKm.toFixed(1)} km from you — real place from OpenStreetMap.`,
-        matchScore: Math.max(55, 95 - Math.round(dKm)),
+        matchScore: Math.max(opts?.nameRegex ? 70 : 55, (opts?.scoreBase ?? 95) - Math.round(dKm)),
         distanceKm: dKm,
       });
     }
-      console.log('[Places Overpass] Real nearby results:', results.length, 'from', endpoint);
+      console.log('[Places Overpass] Real nearby results:', results.length, 'from', endpoint, opts?.nameRegex ? `(matched "${opts.nameRegex}")` : '');
       return results;
     } catch (e) {
       console.log('[Places Overpass]', endpoint, 'failed (trying next):', e);
@@ -1021,7 +1033,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   if (useNearMe && userLocation) {
     locationContext = `\n\nThe user said "near me" and is at lat ${userLocation.latitude}, lon ${userLocation.longitude}${userLocation.city ? `, in ${userLocation.city}` : ''}${userLocation.country ? `, ${userLocation.country}` : ''}. Return restaurants close to these coordinates.`;
   } else if (useCountryBias && userLocation) {
-    locationContext = `\n\nUser is in ${userLocation.country}${userLocation.city ? ` (in ${userLocation.city})` : ''}. If the query does NOT mention a different country/city, ONLY return places in ${userLocation.country}. If it explicitly mentions another location, use that instead. PRIORITIZE PROXIMITY: first places in or around ${userLocation.city || 'the user\'s area'}, then the rest of the user's state/region — include places farther away only when nearby ones run out.`;
+    locationContext = `\n\nThe user is at lat ${userLocation.latitude}, lon ${userLocation.longitude}${userLocation.city ? `, in ${userLocation.city}` : ''}${userLocation.country ? `, ${userLocation.country}` : ''}. If the query does NOT mention a different country/city, ONLY return places in ${userLocation.country}. If it explicitly mentions another location, use that instead. If the query is a DISH or food type (like "roti canai", "sushi", "nasi lemak"), return real places NEAR these coordinates that serve it — neighbourhood restaurants, mamak stalls, warungs, hawkers, food courts, local chains — NOT famous places in other cities or countries, and NOT the dish's origin country unless the user is there. Most results should be within 50 km of the coordinates, all inside ${userLocation.country}. For other queries, first places in or around ${userLocation.city || 'the user\'s area'}, then the rest of the user's state/region — include places farther away only when nearby ones run out.`;
   } else {
     locationContext = '\n\nSearch globally. If the query mentions a location, use it. Otherwise return the most famous/relevant places worldwide.';
   }
@@ -1106,13 +1118,26 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
         })()
       )
     ),
-    // Real OSM data first (exact coordinates), then AI guesses.
-    Promise.all([
-      searchNominatim(officialName, userLocation),
-      userLocation
-        ? searchOverpassNearby(userLocation.latitude, userLocation.longitude, NEARBY_RADIUS_KM)
-        : Promise.resolve([] as PlaceResult[]),
-    ]).then(([nominatim, nearby]) => [...nearby, ...nominatim]),
+    // Real OSM data first (exact coordinates), then AI guesses. The named
+    // pass finds real nearby places matching the query words (a dish or
+    // brand: "roti canai" → actual roti canai stalls within 30 km).
+    (async () => {
+      if (!userLocation) return [] as PlaceResult[];
+      const wordTokens = queryTokens(cleanQuery);
+      const nameRegex = wordTokens.length > 0 ? wordTokens.join('|') : '';
+      const [named, nearby, nominatim] = await Promise.all([
+        nameRegex
+          ? searchOverpassFood(userLocation.latitude, userLocation.longitude, NEARBY_RADIUS_KM, {
+              nameRegex,
+              idPrefix: 'osm-named',
+              scoreBase: 99,
+            })
+          : Promise.resolve([] as PlaceResult[]),
+        searchOverpassFood(userLocation.latitude, userLocation.longitude, NEARBY_RADIUS_KM),
+        searchNominatim(officialName, userLocation),
+      ]);
+      return [...named, ...nearby, ...nominatim];
+    })(),
   ]);
 
   let index = 0;
@@ -1173,20 +1198,10 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
             nameMatchesBrand(r.place.name, cleanQuery)) &&
           !(r.place.latitude === 0 && r.place.longitude === 0)
       )
-    : scoped.filter((r) => isRelevantToQuery(r, relevanceTokens));
-
-  // If the relevance filter was too aggressive for a dish/other search,
-  // backfill with results matching at least half the query tokens so the
-  // list isn't empty — strict matches stay at the top.
-  const pool = !isBrand && relevant.length < 3
-    ? [
-        ...relevant,
-        ...scoped.filter(
-          (r) => !relevant.includes(r) && isPartiallyRelevantToQuery(r, relevanceTokens)
-        ).slice(0, 8),
-      ]
-    : relevant;
-  let final = pool.slice(0, 30);
+    : scoped.filter(
+        (r) => r.place.id.startsWith('osm-named-') || isAnyTokenRelevant(r, relevanceTokens)
+      );
+  let final = relevant.slice(0, 30);
 
   // Replacement pass: closed-place removal (plus the other filters) may
   // leave the list short of the target. Ask the AI for additional distinct
@@ -1213,13 +1228,33 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
         return isBrand
           ? (nameMatchesBrand(r.place.name, officialName) || nameMatchesBrand(r.place.name, cleanQuery)) &&
             !(r.place.latitude === 0 && r.place.longitude === 0)
-          : isRelevantToQuery(r, relevanceTokens);
+          : r.place.id.startsWith('osm-named-') || isAnyTokenRelevant(r, relevanceTokens);
       });
       const before = final.length;
       final = deduplicatePlaces([...final, ...topUpOpen]).slice(0, TARGET_RESULTS);
       console.log(`[Places AI Search] Top-up: got ${topUpRes.places.length}, kept ${final.length - before}, final: ${final.length}`);
     } catch (e) {
       noteAiFailure(e, 'Top-up failed');
+    }
+  }
+
+  // Thin-list rescue for dish/other searches: if AI + named matches came up
+  // short, top the list up with the closest REAL food places from
+  // OpenStreetMap — real and nearby beats an empty list.
+  if (!isBrand && userLocation && final.length < 5) {
+    const exclude = new Set(final.map((r) => normalizeName(r.place.name)));
+    const fill = openRealPlaces
+      .filter(
+        (r) =>
+          r.place.id.startsWith('osm-nearby-') &&
+          !exclude.has(normalizeName(r.place.name)) &&
+          isFoodPlace(r)
+      )
+      .sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9))
+      .slice(0, 12 - final.length);
+    if (fill.length > 0) {
+      console.log(`[Places AI Search] Thin list (${final.length}) — adding ${fill.length} closest real nearby places`);
+      final = deduplicatePlaces([...final, ...fill]);
     }
   }
 
@@ -1230,16 +1265,40 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   if (userLocation && final.length > 0) {
     for (const r of final) r.distanceKm = resultDistanceKm(r, userLocation) ?? undefined;
     const REGION_KM = 150;
+    const FAR_CAP_KM = 300;
     const byDistance = (a: PlaceResult, b: PlaceResult) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9);
     const byScore = (a: PlaceResult, b: PlaceResult) => b.matchScore - a.matchScore;
     const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
     const region = final.filter((r) => r.distanceKm !== undefined && r.distanceKm > NEARBY_RADIUS_KM && r.distanceKm <= REGION_KM).sort(byDistance);
-    const farther = final.filter((r) => r.distanceKm === undefined || r.distanceKm > REGION_KM).sort(byScore);
     const localCount = near.length + region.length;
-    final = localCount >= 10
-      ? [...near, ...region]
-      : [...near, ...region, ...farther].slice(0, Math.max(10, localCount));
-    console.log(`[Places AI Search] Location tiers — near(<=30km): ${near.length}, region(<=150km): ${region.length}, farther kept: ${final.length - localCount}`);
+    let ordered: PlaceResult[];
+    if (isBrand) {
+      // Brand searches intentionally include branches in other cities; the
+      // country scope filter already keeps them in one country.
+      const farther = final.filter((r) => r.distanceKm === undefined || r.distanceKm > REGION_KM).sort(byScore);
+      ordered = localCount >= 10
+        ? [...near, ...region]
+        : [...near, ...region, ...farther].slice(0, Math.max(10, localCount));
+    } else {
+      // Dish/other searches: a dish is eaten everywhere — places thousands
+      // of km away are useless. Backfill only within ~300 km and never keep
+      // unverifiable (0,0) entries whose coordinates the AI made up.
+      const farther = final
+        .filter((r) => r.distanceKm !== undefined && r.distanceKm > REGION_KM && r.distanceKm <= FAR_CAP_KM)
+        .sort(byDistance);
+      ordered = [...near, ...region, ...farther.slice(0, Math.max(0, 10 - localCount))];
+      if (ordered.length < 5) {
+        // Extremely thin area — better to show famous places farther away
+        // than almost nothing.
+        const fallback = final
+          .filter((r) => !ordered.includes(r) && (r.distanceKm === undefined || r.distanceKm > FAR_CAP_KM))
+          .sort(byScore)
+          .slice(0, 10 - ordered.length);
+        ordered = [...ordered, ...fallback];
+      }
+    }
+    final = ordered;
+    console.log(`[Places AI Search] Location tiers — near(<=30km): ${near.length}, region(<=150km): ${region.length}, total: ${final.length}`);
   }
 
   console.log("[Places AI Search] Scope:", scope || "(none)", "food-only:", foodOnly.length, "in-scope:", scoped.length, "after relevance:", relevant.length, "final:", final.length);
