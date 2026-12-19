@@ -334,6 +334,7 @@ export default {
           );
         }
 
+        let geminiAttempted = false;
         if (useGemini) {
           if ((quota.globalCount ?? 0) < (quota.globalLimit ?? 0)) {
             const geminiResponse = await callGemini(
@@ -343,6 +344,7 @@ export default {
               schema,
             );
             if (geminiResponse) return geminiResponse;
+            geminiAttempted = true;
           } else {
             console.log("places-ai: free Gemini daily quota exhausted — using paid gateway");
           }
@@ -356,6 +358,18 @@ export default {
           },
           body: payload.body ?? "",
         });
+        // When the free tier was tried and only the paid gateway rejected us
+        // for lack of credits, that is a TRANSIENT outage from the app's
+        // point of view — the free tier may serve the very next request.
+        // Answer with a retryable 503 instead of passing the gateway's 402
+        // through (which would arm the app's 10-minute "AI offline" state).
+        if (geminiAttempted && (upstream.status === 402 || upstream.status === 403)) {
+          console.log("places-ai: Gemini failed and gateway has no credits — returning transient 503");
+          return Response.json(
+            { error: "ai_temporarily_unavailable", upstream: upstream.status },
+            { status: 503, headers: CORS },
+          );
+        }
         // Pass the upstream status through untouched — the client already
         // handles 402 (no credits), 429 (rate limit) and 5xx.
         return new Response(upstream.body, {

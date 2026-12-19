@@ -144,7 +144,14 @@ async function proxyFetch(url: URL | RequestInfo, init?: RequestInit): Promise<R
  * logs a single soft line (the app degrades to OpenStreetMap results, so it
  * is not an error); anything else logs a soft handled-failure line too. */
 function noteAiFailure(err: unknown, label: string): void {
-  if (isInsufficientCreditsError(err)) {
+  if (extractErrorStatus(err) === 503) {
+    // Free-tier hiccup served as a retryable 503 by our proxy. The next
+    // search retries fresh — this is NOT an outage, so never arm the
+    // "AI offline" banner or the long cooldown.
+    console.warn(
+      `[Places AI Search] ${label}: AI briefly unavailable (free-tier hiccup) — continuing with OpenStreetMap results for this search.`
+    );
+  } else if (isInsufficientCreditsError(err)) {
     aiCreditsExhaustedUntil = Date.now() + AI_CREDITS_COOLDOWN_MS;
     console.warn(
       `[Places AI Search] ${label}: AI gateway credits unavailable — using OpenStreetMap results only for now.`
@@ -567,6 +574,7 @@ async function classifyQuery(query: string): Promise<{ isBrand: boolean; officia
 Query: "${query}"
 
 Decide:
+- IMPORTANT: a dish is not a brand no matter how it is typed — "rot i canai", "roticanai" and "nasi lemak" are all the DISH, not a brand. Only answer "brand" when the query clearly names a specific establishment, chain or franchise (e.g. "McDonald's", "Don Omakase", "kfc").
 - queryKind:
   - "brand": the user is searching for a specific NAMED restaurant / chain / venue (a proper name), even if misspelled, missing spaces, or concatenated into one word (e.g. "donomakase" → Don Omakase, "starbuck" → Starbucks). Franchise chains count. NOT dishes or cuisine styles like "omakase", "sushi", "nasi lemak".
   - "dish": a dish, food type, cuisine, or dining style (e.g. "sushi", "omakase", "ramen", "nasi lemak", "seafood near me").
@@ -930,6 +938,8 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.osm.jp/api/interpreter',
 ];
 
 /** REAL nearby places from OpenStreetMap (Overpass API): named food/drink
