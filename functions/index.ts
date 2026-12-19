@@ -17,8 +17,95 @@ type Env = {
   STRIPE_SECRET_KEY: string;
   EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY: string;
   EXPO_PUBLIC_TOOLKIT_URL?: string;
+  GEMINI_API_KEY?: string;
   DO: Fetcher;
 };
+
+/** Shared daily cap on free-tier Gemini requests — Google's free tier
+ * allows 500/day per project; stay under it with margin. When it is used
+ * up, the proxy falls back to the paid gateway automatically. */
+const GLOBAL_GEMINI_DAILY_LIMIT = 480;
+
+/** Shape of the AI SDK's gateway request body (POST <base>/language-model):
+ * structured output schema + V4 prompt messages. */
+interface SdkGatewayBody {
+  responseFormat?: { type?: string; schema?: unknown };
+  maxOutputTokens?: number;
+  prompt?: { role?: string; content?: { type?: string; text?: string }[] }[];
+}
+
+/** Call the free Gemini API for a structured-output request and answer in
+ * the AI SDK's V4 generate-result shape. Returns null (→ caller falls back
+ * to the paid gateway) on any unsupported shape or Gemini error. */
+async function callGemini(
+  env: Env,
+  modelId: string,
+  sdkBody: SdkGatewayBody,
+  schema: unknown,
+): Promise<Response | null> {
+  const model = modelId.startsWith("google/") ? modelId.slice("google/".length) : modelId;
+  const systemParts: { text: string }[] = [];
+  const contents: { role: string; parts: { text: string }[] }[] = [];
+  for (const message of sdkBody.prompt ?? []) {
+    const parts = (message.content ?? []).map((c) => ({ text: c.text ?? "" }));
+    if (message.role === "system") systemParts.push(...parts);
+    else contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
+  }
+  if (contents.length === 0) return null;
+
+  const body = {
+    contents,
+    ...(systemParts.length > 0 ? { systemInstruction: { parts: systemParts } } : {}),
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseJsonSchema: schema,
+      maxOutputTokens: sdkBody.maxOutputTokens ?? 6000,
+    },
+  };
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
+        body: JSON.stringify(body),
+      },
+    );
+    if (!res.ok) {
+      console.log(`places-ai: Gemini ${res.status} — falling back to paid gateway`);
+      return null;
+    }
+    const data = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
+      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+    };
+    const candidate = data.candidates?.[0];
+    const text = (candidate?.content?.parts ?? []).map((part) => part.text ?? "").join("");
+    if (!text) {
+      console.log("places-ai: Gemini returned no text — falling back to paid gateway");
+      return null;
+    }
+    const usage = data.usageMetadata ?? {};
+    console.log(`places-ai: served by free Gemini (${usage.totalTokenCount ?? "?"} tokens)`);
+    return Response.json(
+      {
+        content: [{ type: "text", text }],
+        structuredOutputText: text,
+        finishReason: { unified: "stop", raw: candidate?.finishReason ?? "STOP" },
+        usage: {
+          inputTokens: { total: usage.promptTokenCount ?? 0, noCache: usage.promptTokenCount ?? 0 },
+          outputTokens: { total: usage.candidatesTokenCount ?? 0, text: usage.candidatesTokenCount ?? 0 },
+          raw: usage,
+        },
+        warnings: [],
+      },
+      { headers: CORS },
+    );
+  } catch (e) {
+    console.log("places-ai: Gemini call failed — falling back to paid gateway:", e);
+    return null;
+  }
+}
 
 const CORS = CORS_HEADERS;
 
@@ -186,7 +273,12 @@ export default {
     // checks PlacesCacheStore first), and budget-exhausted devices get 429.
     if (url.pathname === "/places-ai" && request.method === "POST") {
       try {
-        const payload = (await request.json()) as { url?: string; body?: string; deviceId?: string };
+        const payload = (await request.json()) as {
+          url?: string;
+          body?: string;
+          deviceId?: string;
+          modelId?: string;
+        };
         const toolkitHost = env.EXPO_PUBLIC_TOOLKIT_URL
           ? new URL(env.EXPO_PUBLIC_TOOLKIT_URL).host
           : "toolkit.rork.com";
@@ -195,10 +287,35 @@ export default {
           return Response.json({ error: "invalid target" }, { status: 400, headers: CORS });
         }
 
+        // Decide the provider BEFORE counting: free Gemini first (when a key
+        // is configured and the request is a text-only structured-output
+        // call), paid gateway as fallback.
+        let sdkBody: SdkGatewayBody | null = null;
+        try {
+          sdkBody = JSON.parse(payload.body ?? "null") as SdkGatewayBody;
+        } catch {
+          sdkBody = null;
+        }
+        const schema =
+          sdkBody?.responseFormat?.type === "json" ? sdkBody.responseFormat?.schema : null;
+        const textOnlyPrompt = Array.isArray(sdkBody?.prompt)
+          ? (sdkBody?.prompt ?? []).every(
+              (m) =>
+                Array.isArray(m.content) &&
+                m.content.every((c) => c?.type === "text" && typeof c?.text === "string"),
+            )
+          : false;
+        const modelId = payload.modelId ?? "";
+        const useGemini =
+          !!env.GEMINI_API_KEY && !!schema && !!sdkBody && textOnlyPrompt && modelId.startsWith("google/");
+
         const quotaWrapped = new Request(`https://do.internal/places-quota/check`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceId: payload.deviceId ?? "unknown" }),
+          body: JSON.stringify({
+            deviceId: payload.deviceId ?? "unknown",
+            globalCap: useGemini ? GLOBAL_GEMINI_DAILY_LIMIT : undefined,
+          }),
         });
         quotaWrapped.headers.set("X-Rork-DO-Class", "PlacesQuotaStore");
         quotaWrapped.headers.set("X-Rork-DO-Id", "global");
@@ -206,6 +323,8 @@ export default {
           allowed: boolean;
           count: number;
           limit: number;
+          globalCount?: number;
+          globalLimit?: number;
         };
         if (!quota.allowed) {
           console.log(`places-ai: device quota exhausted (${quota.count}/${quota.limit})`);
@@ -213,6 +332,20 @@ export default {
             { error: "daily_ai_quota_exceeded", count: quota.count, limit: quota.limit },
             { status: 429, headers: CORS },
           );
+        }
+
+        if (useGemini) {
+          if ((quota.globalCount ?? 0) < (quota.globalLimit ?? 0)) {
+            const geminiResponse = await callGemini(
+              env,
+              modelId,
+              sdkBody as SdkGatewayBody,
+              schema,
+            );
+            if (geminiResponse) return geminiResponse;
+          } else {
+            console.log("places-ai: free Gemini daily quota exhausted — using paid gateway");
+          }
         }
 
         const upstream = await fetch(target.toString(), {

@@ -12,6 +12,9 @@ import { BACKEND_URL } from '@/constants/backend';
 const TOOLKIT_URL = process.env['EXPO_PUBLIC_TOOLKIT_URL'] ?? 'https://toolkit.rork.com';
 const gateway = createGateway({
   baseURL: `${TOOLKIT_URL}/v2/vercel/v3/ai`,
+  // Placeholder — the gateway resolves auth before calling fetch, and the
+  // real key is attached by our backend proxy (fetch below).
+  apiKey: 'server-proxied',
   // Every AI request is proxied through our backend: it counts against the
   // device's daily AI budget and attaches the secret key server-side.
   fetch: proxyFetch,
@@ -84,10 +87,29 @@ async function getDeviceId(): Promise<string> {
   }
 }
 
+/** Read one header out of whatever headers container the AI SDK passed. */
+function headerValue(headers: unknown, name: string): string | undefined {
+  if (!headers) return undefined;
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return headers.get(name) ?? undefined;
+  }
+  if (Array.isArray(headers)) {
+    for (const row of headers) {
+      if (Array.isArray(row) && row[0]?.toLowerCase() === name) return row[1];
+    }
+    return undefined;
+  }
+  if (typeof headers === 'object') {
+    return (headers as Record<string, string>)[name];
+  }
+  return undefined;
+}
+
 /** Custom fetch for the AI SDK: instead of calling the gateway directly
  * (which would need the secret key inside the app), every request is
  * proxied through our backend — it counts the call against the device's
- * daily AI budget and attaches the key server-side. */
+ * daily AI budget, serves it from the free Gemini tier when configured,
+ * and otherwise attaches the key server-side. */
 async function proxyFetch(url: URL | RequestInfo, init?: RequestInit): Promise<Response> {
   if (!BACKEND_URL) return fetch(url, init);
   try {
@@ -95,7 +117,12 @@ async function proxyFetch(url: URL | RequestInfo, init?: RequestInit): Promise<R
     const res = await fetch(`${BACKEND_URL}/places-ai`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: String(url), body, deviceId: await getDeviceId() }),
+      body: JSON.stringify({
+        url: String(url),
+        body,
+        deviceId: await getDeviceId(),
+        modelId: headerValue(init?.headers, 'ai-language-model-id') ?? '',
+      }),
     });
     if (res.status === 429) {
       aiQuotaExhaustedUntil = Date.now() + AI_QUOTA_COOLDOWN_MS;

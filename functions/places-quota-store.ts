@@ -7,9 +7,10 @@
  * `X-Rork-DO-Class` / `X-Rork-DO-Id` headers, like GroupStore / MealUpStore.
  *
  * Routes (forwarded from index.ts's /places-ai proxy):
- *   POST /places-quota/check   — body { deviceId }; counts one AI request
- *                                and answers whether the device is still
- *                                within today's budget.
+ *   POST /places-quota/check   — body { deviceId, globalCap? }; counts one
+ *                                AI request and answers whether the device
+ *                                is still within today's budget (and,
+ *                                when globalCap is set, the shared budget).
  *   GET  /places-quota?device= — current usage without counting (tests).
  *
  * The budget counts individual AI calls (classify + batches + top-up), not
@@ -103,10 +104,12 @@ export class PlacesQuotaStore extends DurableObject<Env> {
     return row ? Number(row.count) : 0;
   }
 
-  /** POST /places-quota/check — body { deviceId }. Atomic: DO requests are
-   * serialized, so read-then-write cannot race. */
+  /** POST /places-quota/check — body { deviceId, globalCap? }. Atomic: DO
+   * requests are serialized, so read-then-write cannot race. When globalCap
+   * is set, a shared '__global__' counter is also incremented and reported
+   * (used to stay inside the free Gemini tier's 500 requests/day). */
   private async checkAndCount(request: Request): Promise<Response> {
-    const payload = (await request.json().catch(() => ({}))) as { deviceId?: string };
+    const payload = (await request.json().catch(() => ({}))) as { deviceId?: string; globalCap?: number };
     const deviceId = (payload.deviceId ?? "").slice(0, 80);
     if (!deviceId) {
       return Response.json({ error: "Missing deviceId" }, { status: 400, headers: CORS_HEADERS });
@@ -123,14 +126,27 @@ export class PlacesQuotaStore extends DurableObject<Env> {
     }
 
     // NOTE: this backend's sql.exec takes bindings as VARARGS, not arrays.
-    this.ctx.storage.sql.exec(
-      `INSERT INTO ai_quota (device_id, day, count, updated_at) VALUES (?, ?, 1, ?)
-       ON CONFLICT(device_id, day) DO UPDATE SET count = count + 1, updated_at = ?`,
-      deviceId,
-      day,
-      now,
-      now,
-    );
+    const upsert = (id: string): void =>
+      this.ctx.storage.sql.exec(
+        `INSERT INTO ai_quota (device_id, day, count, updated_at) VALUES (?, ?, 1, ?)
+         ON CONFLICT(device_id, day) DO UPDATE SET count = count + 1, updated_at = ?`,
+        id,
+        day,
+        now,
+        now,
+      );
+    upsert(deviceId);
+
+    const globalCap =
+      typeof payload.globalCap === "number" && payload.globalCap > 0
+        ? Math.floor(payload.globalCap)
+        : 0;
+    let globalCount = 0;
+    if (globalCap > 0) {
+      globalCount = this.countFor("__global__");
+      if (globalCount < globalCap) upsert("__global__");
+    }
+
     // Housekeeping: drop rows untouched for 3 days so the table stays lean.
     this.ctx.storage.sql.exec(
       "DELETE FROM ai_quota WHERE updated_at < ?",
@@ -138,7 +154,13 @@ export class PlacesQuotaStore extends DurableObject<Env> {
     );
 
     return Response.json(
-      { allowed: true, count: count + 1, limit: DAILY_AI_REQUEST_LIMIT },
+      {
+        allowed: true,
+        count: count + 1,
+        limit: DAILY_AI_REQUEST_LIMIT,
+        globalCount: globalCap > 0 ? (globalCount < globalCap ? globalCount + 1 : globalCount) : 0,
+        globalLimit: globalCap,
+      },
       { headers: CORS_HEADERS },
     );
   }
