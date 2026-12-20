@@ -62,14 +62,45 @@ const COUNTRIES = [
     { name: 'Venezuela', code: 'VE' }, { name: 'Vietnam', code: 'VN' }, { name: 'Zimbabwe', code: 'ZW' },
 ];
 
-function openGoogleMaps(query: string) {
-  const encoded = encodeURIComponent(query);
-  const url = Platform.select({
-    ios: `comgooglemaps://?q=${encoded}`,
-    android: `geo:0,0?q=${encoded}`,
-    default: `https://www.google.com/maps/search/?api=1&query=${encoded}`,
-  });
-  const webFallback = `https://www.google.com/maps/search/?api=1&query=${encoded}`;
+function openGoogleMaps(
+  name: string,
+  opts?: {
+    city?: string;
+    country?: string;
+    coords?: { latitude: number; longitude: number } | null;
+    near?: { latitude: number; longitude: number } | null;
+  },
+) {
+  const hasRealCoords =
+    !!opts?.coords && Number.isFinite(opts.coords.latitude) && Number.isFinite(opts.coords.longitude);
+
+  let url: string;
+  let webFallback: string;
+
+  if (hasRealCoords) {
+    // Real surveyed coordinates (OpenStreetMap): drop a pin at the exact spot.
+    const { latitude, longitude } = opts!.coords!;
+    const pin = encodeURIComponent(`${latitude},${longitude}(${name})`);
+    url = Platform.select({
+      ios: `comgooglemaps://?q=${encodeURIComponent(`${latitude},${longitude}`)}`,
+      android: `geo:${latitude},${longitude}?q=${pin}&zoom=17`,
+      default: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${latitude},${longitude}`)}`,
+    }) as string;
+    webFallback = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${latitude},${longitude}`)}`;
+  } else {
+    // AI-suggested place: search the name near the user so Google resolves the real listing.
+    const text = encodeURIComponent([name, opts?.city, opts?.country].filter(Boolean).join(' '));
+    const near = opts?.near;
+    url = Platform.select({
+      ios: `comgooglemaps://?q=${text}`,
+      android:
+        near && Number.isFinite(near.latitude) && Number.isFinite(near.longitude)
+          ? `geo:${near.latitude},${near.longitude}?q=${text}`
+          : '',
+      default: '',
+    }) as string;
+    webFallback = `https://www.google.com/maps/search/?api=1&query=${text}`;
+  }
 
   if (url) {
     Linking.canOpenURL(url).then((supported) => {
@@ -645,8 +676,17 @@ export default function SearchScreen() {
               <TouchableOpacity
                 style={styles.detailMapsButton}
                 onPress={() => {
-                  const label = `${selectedPlace.place.name} ${selectedPlace.place.city}`;
-                  openGoogleMaps(label);
+                  const p = selectedPlace.place;
+                  openGoogleMaps(p.name, {
+                    city: p.city,
+                    country: p.country,
+                    coords: p.id.startsWith('osm-')
+                      ? { latitude: p.latitude, longitude: p.longitude }
+                      : null,
+                    near: liveCoords
+                      ? { latitude: liveCoords.latitude, longitude: liveCoords.longitude }
+                      : null,
+                  });
                 }}
                 activeOpacity={0.7}
               >

@@ -329,7 +329,9 @@ async function reverseGeocode(latitude: number, longitude: number): Promise<{ ci
 
 const BASE_PROMPT = `You are a restaurant and venue discovery assistant. Return restaurants that DIRECTLY match the search query, where the dish or cuisine is the PRIMARY specialty. Prioritize real, well-known places. For broad cuisine searches, include as many quality results as you know — cover famous spots, local favorites, chains, hawker stalls, and hidden gems. Always provide a googleMapsUrl. Sort by matchScore descending.
 
-BRAND RECOGNITION: If the query could be a restaurant BRAND NAME — even if misspelled, missing spaces, or concatenated into one word (e.g. "donomakase" → "Don Omakase", "starbuck" → "Starbucks", "kfcmy" → "KFC Malaysia") — FIRST identify the real brand, THEN return that brand's ACTUAL real outlets/branches that you know of, prioritizing the user's country/region. These brand matches must have matchScore 95-100 and list every distinct branch you are confident exists (different branches in the same or different cities are all valid results). NEVER invent branches that you are not confident exist.`;
+BRAND RECOGNITION: If the query could be a restaurant BRAND NAME — even if misspelled, missing spaces, or concatenated into one word (e.g. "donomakase" → "Don Omakase", "starbuck" → "Starbucks", "kfcmy" → "KFC Malaysia") — FIRST identify the real brand, THEN return that brand's ACTUAL real outlets/branches that you know of, prioritizing the user's country/region. These brand matches must have matchScore 95-100 and list every distinct branch you are confident exists (different branches in the same or different cities are all valid results). NEVER invent branches that you are not confident exist.
+
+NAMING (CRITICAL): Use each place's name EXACTLY as it appears on its real Google Maps listing (e.g. "Nasi Kandar Pelita Bangi", "Restoran Ali Maju"). NEVER invent or guess a generic name (e.g. "Mamak Stall Asri", "Warung Sedap") — if you are not confident the place exists under that exact name on Google Maps, SKIP it entirely. A wrong or generic name means the user cannot find the place on Google Maps.`;
 
 function buildSearchPrompt(query: string, locationContext: string, batchHint: string, isSpecific: boolean): string {
   const quantityLine = isSpecific
@@ -838,9 +840,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v4:${lat},${lng}`;
+    return `v5:${lat},${lng}`;
   }
-  return 'v4:global';
+  return 'v5:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
