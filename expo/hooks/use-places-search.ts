@@ -245,6 +245,10 @@ const QueryClassificationSchema = z.preprocess(
       z.enum(['brand', 'dish', 'other'])
     ),
     officialName: nullableString,
+    mentionsPlace: z.preprocess(
+      (v) => (typeof v === 'boolean' ? v : /^(true|yes|1)$/i.test(String(v ?? '').trim())),
+      z.boolean()
+    ),
   })
 );
 
@@ -563,7 +567,7 @@ function hasHighWordOverlap(a: string, b: string): boolean {
  * concatenated) vs a dish/cuisine vs anything else. Brand queries get a
  * precision search with hard name-matching instead of the broad cuisine
  * search that produces irrelevant results. */
-async function classifyQuery(query: string): Promise<{ isBrand: boolean; officialName: string }> {
+async function classifyQuery(query: string): Promise<{ isBrand: boolean; officialName: string; namesPlace: boolean }> {
   try {
     const res = await generateObjectWithRetry('Classification', {
       messages: [
@@ -579,18 +583,19 @@ Decide:
   - "brand": the user is searching for a specific NAMED restaurant / chain / venue (a proper name), even if misspelled, missing spaces, or concatenated into one word (e.g. "donomakase" → Don Omakase, "starbuck" → Starbucks). Franchise chains count. NOT dishes or cuisine styles like "omakase", "sushi", "nasi lemak".
   - "dish": a dish, food type, cuisine, or dining style (e.g. "sushi", "omakase", "ramen", "nasi lemak", "seafood near me").
   - "other": anything else (e.g. "romantic dinner", "best cafes", "breakfast").
-- officialName: if brand, the corrected official brand name with proper spacing and spelling (e.g. "Don Omakase"). Empty string for dish/other.`,
+- officialName: if brand, the corrected official brand name with proper spacing and spelling (e.g. "Don Omakase"). Empty string for dish/other.
+- mentionsPlace: true ONLY when the query names a specific state, city, town, or area to search in (e.g. "roti canai in Penang", "sushi Johor Bahru", "cafes in Bangsar"). A dish or food type alone is NOT a place; "near me" is NOT a named place. False otherwise.`,
         },
       ],
       schema: QueryClassificationSchema,
     });
     const isBrand = res.queryKind === 'brand';
     const officialName = (res.officialName || '').trim();
-    console.log('[Places AI Search] Classified:', res.queryKind, 'officialName:', officialName);
-    return { isBrand, officialName: officialName || query };
+    console.log('[Places AI Search] Classified:', res.queryKind, 'officialName:', officialName, 'namesPlace:', res.mentionsPlace);
+    return { isBrand, officialName: officialName || query, namesPlace: res.mentionsPlace };
   } catch (e) {
     console.log('[Places AI Search] Classification failed:', e);
-    return { isBrand: false, officialName: query };
+    return { isBrand: false, officialName: query, namesPlace: false };
   }
 }
 
@@ -833,9 +838,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v3:${lat},${lng}`;
+    return `v4:${lat},${lng}`;
   }
-  return 'v3:global';
+  return 'v4:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -970,7 +975,7 @@ async function searchOverpassFood(
       : ''
   }
 );
-out body center 60;`;
+out body center 120;`;
 
   for (const endpoint of OVERPASS_ENDPOINTS) {
     try {
@@ -1077,11 +1082,13 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   }
   let isBrand = isQuoted;
   let officialName = cleanQuery;
+  let namesPlace = false;
   if (!isQuoted && aiAvailable) {
     try {
       const cls = await classifyQuery(cleanQuery);
       isBrand = cls.isBrand;
       officialName = cls.officialName;
+      namesPlace = cls.namesPlace;
     } catch (err) {
       noteAiFailure(err, 'Query classification failed');
     }
@@ -1096,11 +1103,13 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
         'BRAND SEARCH: The user is looking for the restaurant brand "' + officialName + '". Return ONLY real branches/outlets of this exact brand that you are confident actually exist — each result must be one distinct branch. Prioritize the user\'s country/region, but include notable branches in other cities too. Do NOT return other restaurants, competitors, or similar-sounding places. Use official branch names (often the brand name plus area/mall). matchScore 95-100 for every result.',
         'BRAND SEARCH (more branches): Return UP TO 10 real branches of "' + officialName + '" in the user\'s country/region not covered by the most famous outlets. ONLY branches you are confident exist. Do NOT return other restaurants or similar names.',
         'BRAND SEARCH (more branches): Return UP TO 10 real branches of "' + officialName + '" in other cities, regions, or countries not covered by typical results. ONLY branches you are confident exist. Do NOT return other restaurants or similar names.',
+        'BRAND SEARCH (more branches): Return UP TO 10 MORE real branches of "' + officialName + '" — outlet/mall locations, small-town branches, and lesser-known outlets not yet listed. ONLY branches you are confident exist.',
       ]
     : [
-        'BATCH 1/3: Focus on the MOST FAMOUS and iconic places for this query — the legendary, award-winning, and widely-renowned establishments, including well-known chains.',
-        'BATCH 2/3: Focus on LOCAL favorites — hidden gems, hawker stalls, food courts, street food, and night markets the first batch would miss.',
-        'BATCH 3/3: Focus on NEIGHBORHOOD spots — casual mid-range places, cafes, bakeries, and everyday eateries across different areas and cities.',
+        'BATCH 1/4: Focus on the MOST FAMOUS and iconic places for this query — the legendary, award-winning, and widely-renowned establishments, including well-known chains.',
+        'BATCH 2/4: Focus on LOCAL favorites — hidden gems, hawker stalls, food courts, street food, and night markets the first batch would miss.',
+        'BATCH 3/4: Focus on NEIGHBORHOOD spots — casual mid-range places, cafes, bakeries, and everyday eateries across different areas and cities.',
+        'BATCH 4/4: Focus on RELIABLE EVERYDAY options — local chains, mamak stalls, kopitiams, family restaurants, and takeaway spots in residential areas and suburbs.',
       ];
 
     const isSpecific = isBrand;
@@ -1211,12 +1220,12 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     : scoped.filter(
         (r) => r.place.id.startsWith('osm-named-') || isAnyTokenRelevant(r, relevanceTokens)
       );
-  let final = relevant.slice(0, 30);
+  const TARGET_RESULTS = 50;
+  let final = relevant.slice(0, TARGET_RESULTS);
 
   // Replacement pass: closed-place removal (plus the other filters) may
   // leave the list short of the target. Ask the AI for additional distinct
   // places to top the list back up — only runs when there's a shortfall.
-  const TARGET_RESULTS = 30;
   if (final.length < TARGET_RESULTS && !aiBlocked()) {
     try {
       const excludeNames = new Set(allResults.map((r) => normalizeName(r.place.name)));
@@ -1274,41 +1283,44 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // entirely once the local tiers fill the list.
   if (userLocation && final.length > 0) {
     for (const r of final) r.distanceKm = resultDistanceKm(r, userLocation) ?? undefined;
-    const REGION_KM = 150;
-    const FAR_CAP_KM = 300;
     const byDistance = (a: PlaceResult, b: PlaceResult) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9);
     const byScore = (a: PlaceResult, b: PlaceResult) => b.matchScore - a.matchScore;
-    const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
-    const region = final.filter((r) => r.distanceKm !== undefined && r.distanceKm > NEARBY_RADIUS_KM && r.distanceKm <= REGION_KM).sort(byDistance);
-    const localCount = near.length + region.length;
     let ordered: PlaceResult[];
-    if (isBrand) {
-      // Brand searches intentionally include branches in other cities; the
-      // country scope filter already keeps them in one country.
-      const farther = final.filter((r) => r.distanceKm === undefined || r.distanceKm > REGION_KM).sort(byScore);
+    if (namesPlace) {
+      // The query names a state/city/area ("roti canai in Penang") — the
+      // results live THERE, wherever that is relative to the user. Rank by
+      // match relevance; the distance label stays informational.
+      ordered = [...final].sort(byScore);
+    } else if (isBrand) {
+      // Brand searches: nearest branches first, then branches in other
+      // cities as backfill; the country scope filter keeps one country.
+      const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
+      const region = final.filter((r) => r.distanceKm !== undefined && r.distanceKm > NEARBY_RADIUS_KM).sort(byDistance);
+      const farther = final.filter((r) => r.distanceKm === undefined).sort(byScore);
+      const localCount = near.length + region.length;
       ordered = localCount >= 10
         ? [...near, ...region]
         : [...near, ...region, ...farther].slice(0, Math.max(10, localCount));
     } else {
-      // Dish/other searches: a dish is eaten everywhere — places thousands
-      // of km away are useless. Backfill only within ~300 km and never keep
-      // unverifiable (0,0) entries whose coordinates the AI made up.
-      const farther = final
-        .filter((r) => r.distanceKm !== undefined && r.distanceKm > REGION_KM && r.distanceKm <= FAR_CAP_KM)
-        .sort(byDistance);
-      ordered = [...near, ...region, ...farther.slice(0, Math.max(0, 10 - localCount))];
+      // Plain dish/other queries: STRICTLY local. Only places within the
+      // nearby radius are shown — never the 150 km region, never a
+      // different state. If the local area came up nearly empty, the
+      // well-known-places rescue below keeps the list from being bare.
+      const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
+      ordered = [...near];
       if (ordered.length < 5) {
-        // Extremely thin area — better to show famous places farther away
-        // than almost nothing.
-        const fallback = final
-          .filter((r) => !ordered.includes(r) && (r.distanceKm === undefined || r.distanceKm > FAR_CAP_KM))
+        const rescue = final
+          .filter((r) => !ordered.includes(r))
           .sort(byScore)
           .slice(0, 10 - ordered.length);
-        ordered = [...ordered, ...fallback];
+        if (rescue.length > 0) {
+          console.log(`[Places AI Search] Local area thin (${ordered.length}) — rescuing ${rescue.length} well-known places from farther away`);
+        }
+        ordered = [...ordered, ...rescue];
       }
     }
-    final = ordered;
-    console.log(`[Places AI Search] Location tiers — near(<=30km): ${near.length}, region(<=150km): ${region.length}, total: ${final.length}`);
+    final = ordered.slice(0, TARGET_RESULTS);
+    console.log(`[Places AI Search] Location tiers — namesPlace: ${namesPlace}, near(<=30km): ${ordered.filter((r) => (r.distanceKm ?? Infinity) <= NEARBY_RADIUS_KM).length}, total: ${final.length}`);
   }
 
   console.log("[Places AI Search] Scope:", scope || "(none)", "food-only:", foodOnly.length, "in-scope:", scoped.length, "after relevance:", relevant.length, "final:", final.length);
