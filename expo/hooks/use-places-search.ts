@@ -331,7 +331,9 @@ const BASE_PROMPT = `You are a restaurant and venue discovery assistant. Return 
 
 BRAND RECOGNITION: If the query could be a restaurant BRAND NAME — even if misspelled, missing spaces, or concatenated into one word (e.g. "donomakase" → "Don Omakase", "starbuck" → "Starbucks", "kfcmy" → "KFC Malaysia") — FIRST identify the real brand, THEN return that brand's ACTUAL real outlets/branches that you know of, prioritizing the user's country/region. These brand matches must have matchScore 95-100 and list every distinct branch you are confident exists (different branches in the same or different cities are all valid results). NEVER invent branches that you are not confident exist.
 
-NAMING (CRITICAL): Use each place's name EXACTLY as it appears on its real Google Maps listing (e.g. "Nasi Kandar Pelita Bangi", "Restoran Ali Maju"). NEVER invent or guess a generic name (e.g. "Mamak Stall Asri", "Warung Sedap") — if you are not confident the place exists under that exact name on Google Maps, SKIP it entirely. A wrong or generic name means the user cannot find the place on Google Maps.`;
+NAMING (CRITICAL): Use each place's name EXACTLY as it appears on its real Google Maps listing (e.g. "Nasi Kandar Pelita Bangi", "Restoran Ali Maju"). NEVER invent or guess a generic name (e.g. "Mamak Stall Asri", "Warung Sedap") — if you are not confident the place exists under that exact name on Google Maps, SKIP it entirely. A wrong or generic name means the user cannot find the place on Google Maps.
+
+RELEVANCE (CRITICAL): For a dish or cuisine query, only return places where that dish or cuisine is the place's IDENTITY — it is in the name, it is the menu focus, or the place is known for it (e.g. for "seafood": seafood restaurants, ikan bakar stalls, seafood steamboat places). Do NOT return generic restaurants that merely serve the dish among many others (e.g. for "seafood": a mamak stall or mixed-rice stall with one seafood dish). When in doubt, skip the place.`;
 
 function buildSearchPrompt(query: string, locationContext: string, batchHint: string, isSpecific: boolean): string {
   const quantityLine = isSpecific
@@ -729,11 +731,6 @@ function textHasToken(text: string, token: string): boolean {
   return false;
 }
 
-/** Combined searchable text for a place: name + types + description. */
-function placeSearchText(place: PlaceResult): string {
-  return looseText(`${place.place.name} ${place.place.placeType.join(' ')} ${place.description ?? ''}`);
-}
-
 /** Categories that are clearly NOT somewhere people go to eat or drink. */
 const NON_FOOD_TYPES = new Set([
   'hotel', 'hostel', 'motel', 'guesthouse', 'apartment', 'resort', 'lodge',
@@ -804,10 +801,74 @@ function countriesMatch(a: string, b: string): boolean {
  * strictness: a mamak stall near you IS a relevant result even when its
  * name never says "roti" — requiring EVERY token is what used to wipe out
  * all the real nearby places and leave only far-famous AI entries. */
+const SERVING_VERBS = new Set([
+  'serve', 'serves', 'serving', 'served', 'specialise', 'specialises', 'specialising',
+  'specialize', 'specializes', 'specializing', 'offer', 'offers', 'offering',
+  'famous', 'known', 'renowned',
+]);
+const SPECIALTY_NOUNS = new Set([
+  'specialty', 'specialities', 'specialists', 'dish', 'dishes', 'menu', 'restaurant',
+  'place', 'spot', 'joint', 'stall', 'stalls', 'heaven', 'paradise', 'hub', 'kingdom', 'corner',
+]);
+/** Location prepositions: "beside the roti stall" mentions the dish only
+ * to say where the place is — not what it serves. */
+const LOCATIVE_PREPS = new Set([
+  'beside', 'near', 'nearby', 'next', 'opposite', 'behind', 'across', 'along',
+  'facing', 'overlooking', 'adjacent',
+]);
+
+/** Words that add no meaning when measuring how close a serving verb is
+ * to the dish ("famous FOR ITS grilled seafood" is one meaningful step). */
+const FILLER_WORDS = new Set([
+  'for', 'the', 'its', 'a', 'an', 'of', 'their', 'his', 'her', 'some', 'with', 'and', 'as',
+]);
+
+/** True when a query token appears in a place's NAME or TYPES (a strong
+ * signal), or in a description sentence that actually claims the place
+ * serves or is known for it — the token sits within a few words after a
+ * serving verb ("serving grilled seafood") or right before a specialty
+ * noun ("seafood dishes"). A passing mention ("local dishes including
+ * seafood") no longer counts, so a generic restaurant can't sneak into a
+ * cuisine search. */
 function isAnyTokenRelevant(place: PlaceResult, tokens: string[]): boolean {
   if (tokens.length === 0) return true;
-  const text = placeSearchText(place);
-  return tokens.some((t) => textHasToken(text, t));
+  const nameText = looseText(`${place.place.name} ${place.place.placeType.join(' ')}`);
+  const sentences = (place.description ?? '')
+    .split(/(?<=[.!?])\s+/)
+    .map(looseText)
+    .filter(Boolean);
+  return tokens.some((t) => {
+    if (textHasToken(nameText, t)) return true;
+    return sentences.some((sentence) => {
+      if (!textHasToken(sentence, t)) return false;
+      const words = sentence.split(' ');
+      for (let i = 0; i < words.length; i++) {
+        if (!textHasToken(words[i], t)) continue;
+        // Dish leading the sentence ("Roti canai here is crispy...") reads
+        // as what the place is about.
+        if (i === 0) return true;
+        // Serving verb within 3 meaningful words before the token
+        // (fillers don't count): "famous for its seafood".
+        let meaningful = 0;
+        for (let back = 1; i - back >= 0; back++) {
+          const w = words[i - back];
+          if (SERVING_VERBS.has(w)) return true;
+          if (!FILLER_WORDS.has(w)) meaningful++;
+          if (meaningful >= 3) break;
+        }
+        // Specialty noun right after: "seafood dishes", "seafood restaurant".
+        // Specialty noun right after: "seafood dishes", "seafood restaurant" —
+        // unless a location phrase frames it ("beside the roti stall").
+        const prev = i > 0 ? words[i - 1] : '';
+        const prevMeaningful = i > 1 && FILLER_WORDS.has(prev) ? words[i - 2] : prev;
+        if (!LOCATIVE_PREPS.has(prevMeaningful)) {
+          if (i + 1 < words.length && SPECIALTY_NOUNS.has(words[i + 1])) return true;
+          if (i + 2 < words.length && words[i + 1] === 'the' && SPECIALTY_NOUNS.has(words[i + 2])) return true;
+        }
+      }
+      return false;
+    });
+  });
 }
 
 function deduplicatePlaces(results: PlaceResult[], strict = false): PlaceResult[] {
@@ -840,9 +901,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v5:${lat},${lng}`;
+    return `v6:${lat},${lng}`;
   }
-  return 'v5:global';
+  return 'v6:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
