@@ -333,7 +333,9 @@ BRAND RECOGNITION: If the query could be a restaurant BRAND NAME — even if mis
 
 NAMING (CRITICAL): Use each place's name EXACTLY as it appears on its real Google Maps listing (e.g. "Nasi Kandar Pelita Bangi", "Restoran Ali Maju"). NEVER invent or guess a generic name (e.g. "Mamak Stall Asri", "Warung Sedap") — if you are not confident the place exists under that exact name on Google Maps, SKIP it entirely. A wrong or generic name means the user cannot find the place on Google Maps.
 
-RELEVANCE (CRITICAL): For a dish or cuisine query, only return places where that dish or cuisine is the place's IDENTITY — it is in the name, it is the menu focus, or the place is known for it (e.g. for "seafood": seafood restaurants, ikan bakar stalls, seafood steamboat places). Do NOT return generic restaurants that merely serve the dish among many others (e.g. for "seafood": a mamak stall or mixed-rice stall with one seafood dish). When in doubt, skip the place.`;
+RELEVANCE (CRITICAL): For a dish or cuisine query, only return places where that dish or cuisine is the place's IDENTITY — it is in the name, it is the menu focus, or the place is known for it (e.g. for "seafood": seafood restaurants, ikan bakar stalls, seafood steamboat places). Do NOT return generic restaurants that merely serve the dish among many others (e.g. for "seafood": a mamak stall or mixed-rice stall with one seafood dish). When in doubt, skip the place.
+
+CLOSED PLACES (CRITICAL): EXCLUDE any place that is permanently closed, out of business, or relocated. If you are NOT confident a place is currently operating today, do not include it.`;
 
 function buildSearchPrompt(query: string, locationContext: string, batchHint: string, isSpecific: boolean): string {
   const quantityLine = isSpecific
@@ -386,7 +388,7 @@ function mapPlaces(places: any[], baseIndex: number): PlaceResult[] {
       priceLevel: place.priceLevel,
       placeType: place.placeType,
       cuisineEmoji: place.cuisineEmoji || '🍽️',
-      googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(place.name + ' ' + place.city + ' ' + place.country)}`,
+      googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([place.name, place.address || place.city, place.country].filter(Boolean).join(' '))}`,
       closed: place.closed === true || place.closed === 'true' || place.closed === 'yes',
     },
     description: place.description,
@@ -901,9 +903,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v6:${lat},${lng}`;
+    return `v7:${lat},${lng}`;
   }
-  return 'v6:global';
+  return 'v7:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -1340,6 +1342,27 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     }
   }
 
+  // Short-list fill for dish/other searches: even when the specialty
+  // matches are more than 5, a sparse list is weak — top it up with the
+  // closest REAL food places from OpenStreetMap (every one pins correctly
+  // on Google Maps) up to 30 entries.
+  if (!isBrand && !namesPlace && userLocation && final.length < 20) {
+    const exclude = new Set(final.map((r) => normalizeName(r.place.name)));
+    const fill = openRealPlaces
+      .filter(
+        (r) =>
+          r.place.id.startsWith('osm-nearby-') &&
+          !exclude.has(normalizeName(r.place.name)) &&
+          isFoodPlace(r)
+      )
+      .sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9))
+      .slice(0, 30 - final.length);
+    if (fill.length > 0) {
+      console.log(`[Places AI Search] Short list (${final.length}) — filling with ${fill.length} closest real nearby places`);
+      final = deduplicatePlaces([...final, ...fill]);
+    }
+  }
+
   // Location-first ordering for EVERY search when coordinates are known:
   // nearest first (within 30 km), then the rest of the user's region
   // (~same state, 150 km), and farther places only as backfill — dropped
@@ -1369,8 +1392,16 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
       // nearby radius are shown — never the 150 km region, never a
       // different state. If the local area came up nearly empty, the
       // well-known-places rescue below keeps the list from being bare.
-      const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM).sort(byDistance);
-      ordered = [...near];
+      const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM);
+      // Specialty matches first (nearest first), real-but-generic nearby
+      // fillers after — relevance leads, count follows.
+      const relevantNear = near
+        .filter((r) => r.place.id.startsWith('osm-named-') || isAnyTokenRelevant(r, relevanceTokens))
+        .sort(byDistance);
+      const fillerNear = near
+        .filter((r) => !relevantNear.includes(r))
+        .sort(byDistance);
+      ordered = [...relevantNear, ...fillerNear];
       if (ordered.length < 5) {
         const rescue = final
           .filter((r) => !ordered.includes(r))

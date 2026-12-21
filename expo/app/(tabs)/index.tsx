@@ -65,6 +65,7 @@ const COUNTRIES = [
 function openGoogleMaps(
   name: string,
   opts?: {
+    address?: string;
     city?: string;
     country?: string;
     coords?: { latitude: number; longitude: number } | null;
@@ -89,7 +90,7 @@ function openGoogleMaps(
     webFallback = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${latitude},${longitude}`)}`;
   } else {
     // AI-suggested place: search the name near the user so Google resolves the real listing.
-    const text = encodeURIComponent([name, opts?.city, opts?.country].filter(Boolean).join(' '));
+    const text = encodeURIComponent([name, opts?.address || opts?.city, opts?.country].filter(Boolean).join(' '));
     const near = opts?.near;
     url = Platform.select({
       ios: `comgooglemaps://?q=${text}`,
@@ -678,6 +679,7 @@ export default function SearchScreen() {
                 onPress={() => {
                   const p = selectedPlace.place;
                   openGoogleMaps(p.name, {
+                    address: p.address,
                     city: p.city,
                     country: p.country,
                     coords: p.id.startsWith('osm-')
