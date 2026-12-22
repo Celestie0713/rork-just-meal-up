@@ -245,6 +245,10 @@ const QueryClassificationSchema = z.preprocess(
       z.enum(['brand', 'dish', 'other'])
     ),
     officialName: nullableString,
+    foodTerms: z.preprocess(
+      (v) => (Array.isArray(v) ? v.map(String) : []),
+      z.array(z.string())
+    ),
     mentionsPlace: z.preprocess(
       (v) => (typeof v === 'boolean' ? v : /^(true|yes|1)$/i.test(String(v ?? '').trim())),
       z.boolean()
@@ -335,7 +339,9 @@ NAMING (CRITICAL): Use each place's name EXACTLY as it appears on its real Googl
 
 RELEVANCE (CRITICAL): For a dish or cuisine query, only return places where that dish or cuisine is the place's IDENTITY — it is in the name, it is the menu focus, or the place is known for it (e.g. for "seafood": seafood restaurants, ikan bakar stalls, seafood steamboat places). Do NOT return generic restaurants that merely serve the dish among many others (e.g. for "seafood": a mamak stall or mixed-rice stall with one seafood dish). When in doubt, skip the place.
 
-CLOSED PLACES (CRITICAL): EXCLUDE any place that is permanently closed, out of business, or relocated. If you are NOT confident a place is currently operating today, do not include it.`;
+CLOSED PLACES (CRITICAL): EXCLUDE any place that is permanently closed, out of business, or relocated. If you are NOT confident a place is currently operating today, do not include it.
+
+COUNTRY / NATIONALITY QUERIES: If the query is a country or nationality name ("italy", "japan", "korea", "thai"), treat it as that country's CUISINE — return real places NEAR the user that serve that cuisine. NEVER return restaurants located in that country (unless the user is there).`;
 
 function buildSearchPrompt(query: string, locationContext: string, batchHint: string, isSpecific: boolean): string {
   const quantityLine = isSpecific
@@ -575,7 +581,7 @@ function hasHighWordOverlap(a: string, b: string): boolean {
  * concatenated) vs a dish/cuisine vs anything else. Brand queries get a
  * precision search with hard name-matching instead of the broad cuisine
  * search that produces irrelevant results. */
-async function classifyQuery(query: string): Promise<{ isBrand: boolean; officialName: string; namesPlace: boolean }> {
+async function classifyQuery(query: string): Promise<{ isBrand: boolean; officialName: string; namesPlace: boolean; foodTerms: string[] }> {
   try {
     const res = await generateObjectWithRetry('Classification', {
       messages: [
@@ -592,7 +598,8 @@ Decide:
   - "dish": a dish, food type, cuisine, or dining style (e.g. "sushi", "omakase", "ramen", "nasi lemak", "seafood near me").
   - "other": anything else (e.g. "romantic dinner", "best cafes", "breakfast").
 - officialName: if brand, the corrected official brand name with proper spacing and spelling (e.g. "Don Omakase"). Empty string for dish/other.
-- mentionsPlace: true ONLY when the query names a specific state, city, town, or area to search in (e.g. "roti canai in Penang", "sushi Johor Bahru", "cafes in Bangsar"). A dish or food type alone is NOT a place; "near me" is NOT a named place. False otherwise.`,
+- mentionsPlace: true ONLY when the query names a specific state, city, town, or area to search in (e.g. "roti canai in Penang", "sushi Johor Bahru", "cafes in Bangsar"). A dish or food type alone is NOT a place; "near me" is NOT a named place. A query that is ONLY a country or nationality name ("italy", "japan", "korean") is a CUISINE, NOT a place — mentionsPlace must be false.
+- foodTerms: the NORMALIZED dish/cuisine words the results must be about — translate country/nationality names to their cuisine adjective plus that cuisine's signature foods ("italy" → ["italian", "pizza", "pasta"], "japan" → ["japanese", "sushi", "ramen"], "korea" → ["korean", "kimchi", "bbq"]), and split dishes into their words ("roti canai" → ["roti", "canai"], "korean bbq" → ["korean", "bbq"]). For brand queries return [].`,
         },
       ],
       schema: QueryClassificationSchema,
@@ -600,10 +607,13 @@ Decide:
     const isBrand = res.queryKind === 'brand';
     const officialName = (res.officialName || '').trim();
     console.log('[Places AI Search] Classified:', res.queryKind, 'officialName:', officialName, 'namesPlace:', res.mentionsPlace);
-    return { isBrand, officialName: officialName || query, namesPlace: res.mentionsPlace };
+    const foodTerms = (res.foodTerms ?? [])
+      .map((t) => t.toLowerCase().trim())
+      .filter((t) => t.length >= 3);
+    return { isBrand, officialName: officialName || query, namesPlace: res.mentionsPlace, foodTerms };
   } catch (e) {
     console.log('[Places AI Search] Classification failed:', e);
-    return { isBrand: false, officialName: query, namesPlace: false };
+    return { isBrand: false, officialName: query, namesPlace: false, foodTerms: [] };
   }
 }
 
@@ -905,9 +915,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v9:${lat},${lng}`;
+    return `v10:${lat},${lng}`;
   }
-  return 'v9:global';
+  return 'v10:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -1150,16 +1160,22 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   let isBrand = isQuoted;
   let officialName = cleanQuery;
   let namesPlace = false;
+  // Classifier-normalized food terms ("italy" → ["italian"]) — the ONE
+  // source of truth for relevance, the real-map query and the AI hint, so
+  // every cuisine/country/dish word behaves the same way.
+  let foodTerms: string[] = [];
   if (!isQuoted && aiAvailable) {
     try {
       const cls = await classifyQuery(cleanQuery);
       isBrand = cls.isBrand;
       officialName = cls.officialName;
       namesPlace = cls.namesPlace;
+      foodTerms = cls.foodTerms;
     } catch (err) {
       noteAiFailure(err, 'Query classification failed');
     }
   }
+  if (!isBrand && foodTerms.length === 0) foodTerms = queryTokens(cleanQuery);
 
   // Three lean batches of 10, not fewer bigger ones — 15-place batches
   // overflowed the 6000-token output cap and returned truncated JSON
@@ -1209,7 +1225,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
     // brand: "roti canai" → actual roti canai stalls within 30 km).
     (async () => {
       if (!userLocation) return [] as PlaceResult[];
-      const wordTokens = queryTokens(cleanQuery);
+      const wordTokens = isBrand ? queryTokens(cleanQuery) : foodTerms;
       const nameRegex = wordTokens.length > 0 ? wordTokens.join('|') : '';
       const [named, nearby, nominatim] = await Promise.all([
         nameRegex
@@ -1276,7 +1292,7 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
   // usually hallucinated branches.
   // Dish/other searches: relevance filter — every meaningful query token
   // must appear in the place's name, types, or description.
-  const relevanceTokens = isBrand ? [] : queryTokens(cleanQuery);
+  const relevanceTokens = isBrand ? [] : foodTerms;
   const relevant = isBrand
     ? scoped.filter(
         (r) =>
