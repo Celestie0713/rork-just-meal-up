@@ -356,7 +356,7 @@ COUNTRY / NATIONALITY QUERIES: If the query is a country or nationality name ("i
 function buildSearchPrompt(query: string, locationContext: string, batchHint: string, isSpecific: boolean): string {
   const quantityLine = isSpecific
     ? 'QUANTITY: Return ONLY places that GENUINELY match this exact name. If fewer than 5 real places exist worldwide, return ONLY those — do NOT fabricate similar-sounding places. Quality over quantity. Return AT MOST 10 places.'
-    : 'QUANTITY: Return AT MOST 10 diverse, real restaurants — exactly 10 when that many genuinely exist. Every result must be a distinct, real restaurant. Do NOT return more than 10.';
+    : 'QUANTITY: Return AT MOST 25 diverse, real restaurants — return as many as genuinely exist up to 25. Every result must be a distinct, real restaurant. Do NOT fabricate places to reach 25.';
 
   return `${BASE_PROMPT}
 
@@ -445,7 +445,7 @@ async function fetchNominatim(
   bounded: boolean
 ): Promise<PlaceResult[]> {
   try {
-    let url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=25&addressdetails=1&extratags=1`;
+    let url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=50&addressdetails=1&extratags=1`;
     if (bounded && userLocation) {
       // Restrict to a ~110 km box around the user — approximately their
       // state/region — so Nominatim hits are actually local.
@@ -935,9 +935,9 @@ function placesCacheLoc(userLocation?: UserLocation | null): string {
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 20) / 20;
     const lng = Math.round(userLocation.longitude * 20) / 20;
-    return `v11:${lat},${lng}`;
+    return `v12:${lat},${lng}`;
   }
-  return 'v11:global';
+  return 'v12:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -1073,7 +1073,7 @@ async function searchOverpassFood(
       : ''
   }
 );
-out body center 120;`;
+out body center 250;`;
 
   // Ask every mirror at once and take the first good answer — trying them
   // one after another cost 20+ seconds when the first ones were down.
@@ -1145,7 +1145,7 @@ out body center 120;`;
 
 const NEARBY_RADIUS_KM = 30;
 const WIDE_RADIUS_KM = 100;
-const TARGET_RESULTS = 50;
+const TARGET_RESULTS = 100;
 
 /** Cuisine words for country names — only used when AI is unavailable. */
 const COUNTRY_CUISINE: Record<string, string> = {
