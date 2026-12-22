@@ -596,13 +596,16 @@ export default function SearchScreen() {
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.placesList}
               ListHeaderComponent={
-                placesSearch.quotaExceeded ? (
+                placesSearch.data.notice || placesSearch.data.mapOnly || placesSearch.quotaExceeded ? (
                   <Text style={styles.placesNoticeText}>
-                    You've reached today's fresh AI search limit — showing nearby results. Fresh AI search returns tomorrow.
-                  </Text>
-                ) : placesSearch.insufficientCredits ? (
-                  <Text style={styles.placesNoticeText}>
-                    AI-powered search is offline right now — showing basic results only.
+                    {[
+                      placesSearch.data.notice,
+                      placesSearch.quotaExceeded
+                        ? "Today's AI search limit is used up — only map results are showing."
+                        : placesSearch.data.mapOnly
+                        ? 'AI search is unavailable right now — only map results are showing.'
+                        : null,
+                    ].filter(Boolean).join(' ')}
                   </Text>
                 ) : undefined
               }
@@ -612,12 +615,21 @@ export default function SearchScreen() {
               <UtensilsCrossed size={40} color={Colors.textLight} />
               <Text style={styles.placesEmptyText}>No places found</Text>
               <Text style={styles.placesEmptySubtext}>
-                {placesSearch.quotaExceeded
-                  ? "You've reached today's fresh AI search limit. Fresh AI search returns tomorrow — nearby results still work."
-                  : placesSearch.insufficientCredits
-                  ? 'AI-powered search is offline right now. Please try again later.'
-                  : 'Try a different search'}
+                {[
+                  placesSearch.data.notice ?? 'Try a different search',
+                  placesSearch.quotaExceeded
+                    ? "Today's AI search limit is used up — only map results are searched."
+                    : placesSearch.data.mapOnly
+                    ? 'AI search is unavailable right now — only map results were searched.'
+                    : null,
+                ].filter(Boolean).join(' ')}
               </Text>
+              {placesSearch.data.needsLocation && (
+                <TouchableOpacity style={styles.placesAddButton} onPress={handlePlaceSearch} activeOpacity={0.7}>
+                  <MapPin size={16} color={Colors.primary} />
+                  <Text style={styles.placesAddButtonText}>Turn on location</Text>
+                </TouchableOpacity>
+              )}
             </View>
           ) : (
             <View style={styles.placesEmpty}>
