@@ -11,8 +11,10 @@ import { MealUpStore } from "./meal-up-store";
 import { PlacesCacheStore } from "./places-cache-store";
 import { PlacesQuotaStore } from "./places-quota-store";
 import { handleGooglePlaces } from "./places-google";
+import { EateryStore } from "./eatery-store";
+import { handleEateries } from "./eatery-routes";
 
-export { GroupStore, MealUpStore, PlacesCacheStore, PlacesQuotaStore };
+export { GroupStore, MealUpStore, PlacesCacheStore, PlacesQuotaStore, EateryStore };
 
 type Env = {
   STRIPE_SECRET_KEY: string;
@@ -20,6 +22,7 @@ type Env = {
   EXPO_PUBLIC_TOOLKIT_URL?: string;
   GEMINI_API_KEY?: string;
   DO: Fetcher;
+  IMPORT_KEY?: string;
 };
 
 /** Shared daily cap on free-tier Gemini requests — Google's free tier
@@ -165,6 +168,9 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS });
     }
+
+    // /eateries/* — our own saved eatery list
+    if (url.pathname.startsWith("/eateries/")) return handleEateries(request, env);
 
     // POST /checkout-session — create a Stripe Checkout session
     if (url.pathname === "/checkout-session" && request.method === "POST") {

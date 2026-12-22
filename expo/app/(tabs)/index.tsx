@@ -604,9 +604,11 @@ export default function SearchScreen() {
               contentContainerStyle={styles.placesList}
               ListHeaderComponent={
                 <>
-                {placesSearch.data.fromGoogle ? (
+                {placesSearch.data.saved || placesSearch.data.fromGoogle ? (
                   <Text style={styles.placesNoticeText}>
-                    {placesSearch.data.results.length} places from Google Maps, nearest first
+                    {placesSearch.data.results.length} places
+                    {placesSearch.data.saved ? '' : ' from Google Maps'}, nearest first
+                    {placesSearch.data.saved ? ' · Data: Overture Maps Foundation' : ''}
                   </Text>
                 ) : null}
                 {placesSearch.data.notice || placesSearch.data.mapOnly || placesSearch.quotaExceeded ? (
@@ -626,6 +628,14 @@ export default function SearchScreen() {
                   </Text>
                 ) : null}
                 </>
+              }
+              ListFooterComponent={
+                placesSearch.data.more && placesSearch.data.results.length > 0 ? (
+                  <TouchableOpacity style={styles.placesAddButton} onPress={placesSearch.findMore} disabled={placesSearch.isFindingMore} activeOpacity={0.7}>
+                    {placesSearch.isFindingMore ? <ActivityIndicator size="small" color={Colors.primary} /> : <Map size={16} color={Colors.primary} />}
+                    <Text style={styles.placesAddButtonText}>Find more on Google Maps</Text>
+                  </TouchableOpacity>
+                ) : undefined
               }
             />
           ) : placesSearch.data && placesSearch.data.results.length === 0 ? (
@@ -648,6 +658,12 @@ export default function SearchScreen() {
                   <Text style={styles.placesAddButtonText}>Turn on location</Text>
                 </TouchableOpacity>
               )}
+              {placesSearch.data.more ? (
+                <TouchableOpacity style={styles.placesAddButton} onPress={placesSearch.findMore} disabled={placesSearch.isFindingMore} activeOpacity={0.7}>
+                  {placesSearch.isFindingMore ? <ActivityIndicator size="small" color={Colors.primary} /> : <Map size={16} color={Colors.primary} />}
+                  <Text style={styles.placesAddButtonText}>Find more on Google Maps</Text>
+                </TouchableOpacity>
+              ) : null}
               <TouchableOpacity style={styles.placesAddButton} onPress={searchOnGoogleMaps} activeOpacity={0.7}>
                 <Map size={16} color={Colors.primary} />
                 <Text style={styles.placesAddButtonText}>Search Google Maps</Text>
@@ -711,8 +727,8 @@ export default function SearchScreen() {
                 style={styles.detailMapsButton}
                 onPress={() => {
                   const p = selectedPlace.place;
-                  // Google results carry the link to their exact listing.
-                  if (p.id.startsWith('g-') && p.googleMapsUrl) {
+                  // Google and saved results carry their own Maps link.
+                  if ((p.id.startsWith('g-') || p.id.startsWith('ov-')) && p.googleMapsUrl) {
                     void Linking.openURL(p.googleMapsUrl);
                     return;
                   }

@@ -5,6 +5,7 @@ import { createGateway, generateObject, type ModelMessage } from 'ai';
 import { z } from 'zod';
 import { BACKEND_URL } from '@/constants/backend';
 import { fetchGooglePlaces, type MapsPlace } from '@/lib/google-places';
+import { fetchSavedEateries, type SavedEatery } from '@/lib/saved-eateries';
 
 // Toolkit v2 gateway — the v1 compat endpoints (/llm/object) were shut down
 // (410 V1_TOOLKIT_DEPRECATED). Calls authenticate with the project's toolkit
@@ -317,6 +318,10 @@ export interface PlacesSearchResult {
   mapOnly?: boolean;
   /** Listings come from Google Maps (must be attributed on screen). */
   fromGoogle?: boolean;
+  /** Listings come from our saved list (its source is credited on screen). */
+  saved?: boolean;
+  /** Set when the user can still ask Google Maps for more. */
+  more?: GoogleSearchArgs;
 }
 
 export interface UserLocation {
@@ -1212,14 +1217,116 @@ function fromGoogle(p: MapsPlace, country: string): PlaceResult {
   };
 }
 
-/** Real listings from Google Maps, nearest first, under the same distance
- * rules as the free search. Returns the reason when Google can't answer. */
-async function searchGoogle(opts: {
+interface GoogleSearchArgs {
   textQuery: string;
   brand: string | null;
   center: UserLocation;
   area: SearchArea | null;
-}): Promise<PlacesSearchResult | 'limit' | 'error'> {
+}
+
+const SAVED_COUNTRIES: Record<string, string> = { MY: 'Malaysia', SG: 'Singapore' };
+
+function savedEmoji(category: string): string {
+  const match = [
+    ['burger', '🍔'], ['pizza', '🍕'], ['sushi', '🍣'], ['japanese', '🍣'], ['coffee', '☕'], ['cafe', '☕'],
+    ['bakery', '🥐'], ['dessert', '🍰'], ['ice_cream', '🍦'], ['seafood', '🦐'], ['chinese', '🥢'],
+    ['indian', '🍛'], ['noodle', '🍜'], ['chicken', '🍗'], ['bar', '🍺'],
+  ].find(([word]) => category.includes(word));
+  return match?.[1] ?? '🍽️';
+}
+
+function fromSaved(p: SavedEatery): PlaceResult {
+  const country = SAVED_COUNTRIES[p.country] ?? p.country;
+  const where = [p.name, p.address, p.area, country].filter(Boolean).join(', ');
+  return {
+    place: {
+      id: `ov-${p.id}`,
+      name: p.name,
+      address: p.address || p.area,
+      city: p.area,
+      country,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      rating: 0,
+      priceLevel: 0,
+      placeType: p.category ? [p.category.replace(/_/g, ' ')] : [],
+      cuisineEmoji: savedEmoji(p.category),
+      googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(where)}`,
+    },
+    description: '',
+    matchScore: 100,
+  };
+}
+
+/** Our own saved list: no lookup fee. Null where it has no data. */
+async function searchSaved(args: GoogleSearchArgs): Promise<PlacesSearchResult | null> {
+  const { textQuery, brand, center, area } = args;
+  const reply = await fetchSavedEateries({
+    textQuery,
+    latitude: center.latitude,
+    longitude: center.longitude,
+    brand: !!brand,
+    radiusKm: area?.radiusKm,
+  });
+  if (!reply?.covered) return null;
+  const results = reply.places
+    .map(fromSaved)
+    .map((r) => ({ ...r, distanceKm: resultDistanceKm(r, center) ?? undefined }));
+
+  let notice = area ? `Showing results around ${area.label}.` : undefined;
+  if (results.length === 0) {
+    notice = area
+      ? `No matching places found around ${area.label}.`
+      : brand
+        ? `Couldn't find "${brand}" nearby.`
+        : `Nothing found within ${WIDE_RADIUS_KM} km of you.`;
+  } else if (!area && reply.radiusKm > NEARBY_RADIUS_KM) {
+    notice = brand
+      ? `No branch within ${NEARBY_RADIUS_KM} km — showing the nearest ones.`
+      : `Nothing within ${NEARBY_RADIUS_KM} km — showing places up to ${WIDE_RADIUS_KM} km away.`;
+  }
+  console.log('[Places Saved] Final:', results.length);
+  return {
+    results,
+    totalResults: results.length,
+    insufficientCredits: false,
+    quotaExceeded: false,
+    notice,
+    saved: true,
+    more: args,
+  };
+}
+
+/** Adds Google Maps listings the saved list didn't have, nearest first. */
+async function addGoogleResults(base: PlacesSearchResult, args: GoogleSearchArgs): Promise<PlacesSearchResult> {
+  const google = await searchGoogle(args);
+  if (typeof google === 'string') {
+    return {
+      ...base,
+      notice: google === 'limit'
+        ? 'The Google Maps search limit is used up for now.'
+        : 'Google Maps search failed. Try again.',
+    };
+  }
+  const added = google.results.filter(
+    (g) => !base.results.some((r) => isSameLocation(r, g) && isSimilarName(r, g, true)),
+  );
+  const results = [...base.results, ...added].sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9));
+  return {
+    ...base,
+    results,
+    totalResults: results.length,
+    more: undefined,
+    fromGoogle: added.length > 0,
+    notice: added.length > 0
+      ? `Added ${added.length} more from Google Maps.`
+      : 'Google Maps had nothing more to add.',
+  };
+}
+
+/** Real listings from Google Maps, nearest first, under the same distance
+ * rules as the free search. Returns the reason when Google can't answer. */
+async function searchGoogle(opts: GoogleSearchArgs): Promise<PlacesSearchResult | 'limit' | 'error'> {
   const { textQuery, brand, center, area } = opts;
   const reply = await fetchGooglePlaces({
     textQuery,
@@ -1316,14 +1423,19 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
   }
   const radiusKm = area ? area.radiusKm : NEARBY_RADIUS_KM;
 
+  // Our saved list first; Google Maps only where it has no data.
+  const args: GoogleSearchArgs = {
+    textQuery: isBrand ? officialName : googleTextQuery(cleanQuery, cls.areaName),
+    brand: isBrand ? officialName : null,
+    center,
+    area,
+  };
+  const saved = await searchSaved(args);
+  if (saved) return saved;
+
   let googleNotice: string | undefined;
   {
-    const google = await searchGoogle({
-      textQuery: isBrand ? officialName : googleTextQuery(cleanQuery, cls.areaName),
-      brand: isBrand ? officialName : null,
-      center,
-      area,
-    });
+    const google = await searchGoogle(args);
     if (typeof google !== 'string') return google;
     googleNotice =
       google === 'limit'
@@ -1619,6 +1731,18 @@ export function usePlacesSearch() {
     },
   });
 
+  const moreMutation = useMutation({
+    mutationFn: async (base: PlacesSearchResult) => ({
+      base,
+      result: base.more ? await addGoogleResults(base, base.more) : base,
+    }),
+    // Ignore the answer if the user has searched again meanwhile.
+    onSuccess: ({ base, result }) => setData((current) => (current === base ? result : current)),
+  });
+  const findMore = () => {
+    if (data?.more && !moreMutation.isPending) moreMutation.mutate(data);
+  };
+
   // Detect the user's location BEFORE searching so results are scoped to
   // where they actually are. On web this reuses the browser geolocation
   // prompt; on native it fires the explicit permission request (safe inside
@@ -1659,6 +1783,8 @@ export function usePlacesSearch() {
     needsLocationForQuery,
     requestLocationPermission,
     clearResults,
+    findMore,
+    isFindingMore: moreMutation.isPending,
     refetch: () => {
       if (mutation.variables) {
         mutation.mutate(mutation.variables);

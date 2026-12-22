@@ -26,9 +26,7 @@ export interface MapsPlace {
 
 /** One lookup returns at most ~15 listings, so look from several spots about
  * 4.5 km apart and merge. An eatery's name needs far fewer. */
-const FOOD_SPOTS = [
-  [0, 0], [0.04, 0], [-0.04, 0], [0, 0.04], [0, -0.04], [0.035, -0.035], [-0.035, 0.035], [-0.035, -0.035],
-];
+const FOOD_SPOTS = [[0, 0], [0.04, 0.035], [-0.04, -0.035]];
 const BRAND_SPOTS = [[0, 0], [0.06, 0], [-0.06, 0]];
 
 async function reserve(env: Env, deviceId: string, lookups: number): Promise<boolean> {

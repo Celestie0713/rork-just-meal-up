@@ -32,10 +32,10 @@ type Env = {
 const DAILY_AI_REQUEST_LIMIT = 120;
 
 /** Google Maps lookups cost AI credits (about US$0.015 each at list price; a
- * food search uses 8), so they are capped: 500 searches a month in total and
- * 10 a day per device. */
-const MONTHLY_GOOGLE_LIMIT = 4000;
-const DAILY_GOOGLE_DEVICE_LIMIT = 80;
+ * search uses 3), so they are capped: 500 searches a month in total and 10 a
+ * day per device. */
+const MONTHLY_GOOGLE_LIMIT = 1500;
+const DAILY_GOOGLE_DEVICE_LIMIT = 30;
 
 /** The AI free tier resets at midnight Pacific — use the same day boundary
  * so a paid-gateway switch later lines up naturally. */
