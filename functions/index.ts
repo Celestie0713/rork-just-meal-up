@@ -26,6 +26,10 @@ type Env = {
  * up, the proxy falls back to the paid gateway automatically. */
 const GLOBAL_GEMINI_DAILY_LIMIT = 480;
 
+/** Second free model, tried when the requested one is busy. */
+const GEMINI_BACKUP_MODEL = "gemini-3.1-flash-lite";
+const GEMINI_RETRY_DELAY_MS = 800;
+
 /** Shape of the AI SDK's gateway request body (POST <base>/language-model):
  * structured output schema + V4 prompt messages. */
 interface SdkGatewayBody {
@@ -62,15 +66,25 @@ async function callGemini(
       maxOutputTokens: sdkBody.maxOutputTokens ?? 6000,
     },
   };
+  const request = (name: string) =>
+    fetch(`https://generativelanguage.googleapis.com/v1beta/models/${name}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
+      body: JSON.stringify(body),
+    });
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
-        body: JSON.stringify(body),
-      },
-    );
+    let res = await request(model);
+    // Busy (5xx): wait a moment and ask again.
+    if (res.status >= 500) {
+      console.log(`places-ai: Gemini ${res.status} — retrying`);
+      await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAY_MS));
+      res = await request(model);
+    }
+    // Still busy or rate limited: the backup free model has its own capacity.
+    if ((res.status >= 500 || res.status === 429) && model !== GEMINI_BACKUP_MODEL) {
+      console.log(`places-ai: Gemini ${res.status} — trying ${GEMINI_BACKUP_MODEL}`);
+      res = await request(GEMINI_BACKUP_MODEL);
+    }
     if (!res.ok) {
       console.log(`places-ai: Gemini ${res.status} — falling back to paid gateway`);
       return null;
@@ -278,6 +292,7 @@ export default {
           body?: string;
           deviceId?: string;
           modelId?: string;
+          headers?: Record<string, string>;
         };
         const toolkitHost = env.EXPO_PUBLIC_TOOLKIT_URL
           ? new URL(env.EXPO_PUBLIC_TOOLKIT_URL).host
@@ -353,6 +368,10 @@ export default {
         const upstream = await fetch(target.toString(), {
           method: "POST",
           headers: {
+            // The gateway rejects calls without the AI SDK's `ai-*` headers.
+            ...Object.fromEntries(
+              Object.entries(payload.headers ?? {}).filter(([name]) => name.toLowerCase().startsWith("ai-")),
+            ),
             "Content-Type": "application/json",
             Authorization: `Bearer ${env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY}`,
           },

@@ -121,6 +121,10 @@ async function proxyFetch(url: URL | RequestInfo, init?: RequestInit): Promise<R
         url: String(url),
         body,
         deviceId: await getDeviceId(),
+        // Protocol headers the paid backup needs; never the placeholder key.
+        headers: Object.fromEntries(
+          [...new Headers(init?.headers).entries()].filter(([name]) => name.startsWith('ai-')),
+        ),
         modelId: headerValue(init?.headers, 'ai-language-model-id') ?? '',
       }),
     });
