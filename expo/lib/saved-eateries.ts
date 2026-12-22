@@ -10,6 +10,8 @@ export interface SavedEatery {
   address: string;
   category: string;
   country: string;
+  /** The name itself shows the food searched for. */
+  byName?: boolean;
 }
 
 export interface SavedReply {
@@ -27,6 +29,7 @@ export async function fetchSavedEateries(body: {
   longitude: number;
   brand: boolean;
   radiusKm?: number;
+  limit?: number;
 }): Promise<SavedReply | null> {
   try {
     const res = await fetch(`${BACKEND_URL}/eateries/search`, {

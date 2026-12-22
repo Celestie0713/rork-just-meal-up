@@ -8,7 +8,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { matchesBrand, foodMatcher } from "./eatery-match";
+import { matchesBrand, foodMatcher, nameMatcher } from "./eatery-match";
 
 /** [id, name, lat, lng, area, category, address, countryCode] */
 type Row = [string, string, number, number, string, string, string, string];
@@ -22,6 +22,8 @@ export interface Eatery {
   address: string;
   category: string;
   country: string;
+  /** The name itself shows the food searched for. */
+  byName: boolean;
 }
 
 const CELLS_PER_DEGREE = 20;
@@ -79,6 +81,8 @@ export class EateryStore extends DurableObject {
     const textQuery = String(body.textQuery ?? "").slice(0, 120);
     const brand = body.brand === true;
     const areaKm = Number(body.radiusKm) || 0;
+    // The app asks for a bigger pool when it double-checks relevance itself.
+    const maxResults = Math.min(Math.max(Number(body.limit) || MAX_RESULTS, 1), 100);
     const y = Math.floor(lat * CELLS_PER_DEGREE);
     const x = Math.floor(lng * CELLS_PER_DEGREE);
     const covered =
@@ -88,6 +92,7 @@ export class EateryStore extends DurableObject {
     if (!covered) return { covered, places: [], radiusKm: 0 };
 
     const food = foodMatcher(textQuery);
+    const inName = nameMatcher(textQuery);
     const match = brand ? (r: Row) => matchesBrand(r[1], textQuery) : (r: Row) => food(r[1], r[5]);
     // Small circle first: dense cities fill the list without reading far out.
     const steps = areaKm > 0 ? [areaKm] : [10, NEARBY_KM, brand ? FAR_BRANCH_KM : WIDE_KM];
@@ -98,7 +103,7 @@ export class EateryStore extends DurableObject {
       if (step > NEARBY_KM && areaKm === 0 && found.length > 0) break;
       radiusKm = step;
       found = this.scan(lat, lng, step, match);
-      if (found.length >= MAX_RESULTS) break;
+      if (found.filter((f) => brand || inName(f.row[1])).length >= maxResults) break;
     }
 
     // A far branch must not be across a border.
@@ -107,6 +112,11 @@ export class EateryStore extends DurableObject {
       if (home) found = found.filter((f) => f.row[7] === home);
     }
 
+    // Places matched only by their listed category get their own allowance,
+    // so they can't crowd out places whose name shows the food.
+    const categoryCap = brand ? 0 : Math.min(60, maxResults);
+    let named = 0;
+    let unnamed = 0;
     const places: Eatery[] = [];
     const seen: { key: string; lat: number; lng: number }[] = [];
     for (const { row } of found) {
@@ -114,8 +124,12 @@ export class EateryStore extends DurableObject {
       const key = name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
       if (seen.some((s) => s.key === key && km(s.lat, s.lng, pLat, pLng) < 0.25)) continue;
       seen.push({ key, lat: pLat, lng: pLng });
-      places.push({ id, name, latitude: pLat, longitude: pLng, area, category, address, country });
-      if (places.length === MAX_RESULTS) break;
+      const byName = brand || inName(name);
+      if (byName ? named >= maxResults : unnamed >= categoryCap) continue;
+      if (byName) named++;
+      else unnamed++;
+      places.push({ id, name, latitude: pLat, longitude: pLng, area, category, address, country, byName });
+      if (named >= maxResults && unnamed >= categoryCap) break;
     }
     return { covered, places, radiusKm };
   }

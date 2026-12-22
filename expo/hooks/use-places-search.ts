@@ -1258,8 +1258,57 @@ function fromSaved(p: SavedEatery): PlaceResult {
   };
 }
 
+const SAVED_POOL = 40;
+const RELEVANCE_TIMEOUT_MS = 8000;
+const SAVED_SHOWN = 40;
+
+const RelevanceSchema = z.object({
+  keep: z.array(z.preprocess((v) => Number(v), z.number())),
+});
+
+/** The open data often tags places with the wrong cuisine ("Nana Tomyam" as
+ * Italian), so an AI pass keeps only places that truly fit the search.
+ * Null when the check can't run. */
+async function relevantIndexes(query: string, places: SavedEatery[]): Promise<Set<number> | null> {
+  if (aiBlocked() || places.length === 0) return places.length === 0 ? new Set() : null;
+  const list = places
+    .map((p, i) => `${i}: ${p.name} | ${p.category.replace(/_/g, ' ') || 'eatery'} | ${p.area}`)
+    .join('\n');
+  try {
+    const check = generateObjectWithRetry('Relevance', {
+      messages: [
+        {
+          role: 'user',
+          content: `Someone searched a food app for: "${query}"
+
+Places nearby (index: name | listed category | area). The listed category is often WRONG — judge mainly by the name and what you know about the place.
+
+${list}
+
+Return in "keep" only the indexes of places you KNOW mainly serve "${query}" or are well known for it (e.g. Saizeriya is Italian). Drop places whose name shows a different cuisine or dish (e.g. "Nana Tomyam" is Thai, not Italian; "Nasi Kukus & Western Food" is not Italian), generic names that don't show the food (e.g. "Humble Chef", "Art Food Cafe", "Damai Niaga"), steakhouses, cafes, bars, convenience stores, and anything you are unsure about. Being strict is better than showing irrelevant places.`,
+        },
+      ],
+      schema: RelevanceSchema,
+    });
+    check.catch(() => undefined); // A late failure after the time limit is ignored.
+    // Never keep people waiting on it: past the limit, name matches only.
+    const res = await Promise.race([
+      check,
+      sleep(RELEVANCE_TIMEOUT_MS).then(() => {
+        throw new Error('Relevance check timed out');
+      }),
+    ]);
+    const keep = new Set(res.keep.filter((i) => Number.isInteger(i) && i >= 0 && i < places.length));
+    console.log('[Places Saved] Relevance kept', keep.size, 'of', places.length);
+    return keep;
+  } catch (e) {
+    noteAiFailure(e, 'Relevance check failed');
+    return null;
+  }
+}
+
 /** Our own saved list: no lookup fee. Null where it has no data. */
-async function searchSaved(args: GoogleSearchArgs): Promise<PlacesSearchResult | null> {
+async function searchSaved(args: GoogleSearchArgs, userQuery: string): Promise<PlacesSearchResult | null> {
   const { textQuery, brand, center, area } = args;
   const reply = await fetchSavedEateries({
     textQuery,
@@ -1267,9 +1316,22 @@ async function searchSaved(args: GoogleSearchArgs): Promise<PlacesSearchResult |
     longitude: center.longitude,
     brand: !!brand,
     radiusKm: area?.radiusKm,
+    limit: brand ? SAVED_SHOWN : SAVED_POOL,
   });
   if (!reply?.covered) return null;
-  const results = reply.places
+  let places = reply.places;
+  if (!brand && places.length > 0) {
+    // A name that shows the food is kept; places matched only by their
+    // (often wrong) listed category are checked by AI.
+    const unsure = places.filter((p) => !p.byName);
+    const keep = await relevantIndexes(userQuery, unsure);
+    const approved = new Set(keep ? unsure.filter((_, i) => keep.has(i)) : []);
+    const strict = places.filter((p) => p.byName || approved.has(p));
+    // If the check couldn't run and no name matched, show what we have.
+    if (keep || strict.length > 0) places = strict;
+  }
+  const results = places
+    .slice(0, SAVED_SHOWN)
     .map(fromSaved)
     .map((r) => ({ ...r, distanceKm: resultDistanceKm(r, center) ?? undefined }));
 
@@ -1430,7 +1492,7 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
     center,
     area,
   };
-  const saved = await searchSaved(args);
+  const saved = await searchSaved(args, cleanQuery);
   if (saved) return saved;
 
   let googleNotice: string | undefined;

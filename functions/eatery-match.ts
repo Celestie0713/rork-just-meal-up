@@ -20,7 +20,7 @@ const SYNONYMS: Record<string, string[]> = {
   indonesian: ["indonesian"],
   thai: ["thai"],
   vietnamese: ["vietnamese", "pho "],
-  italian: ["italian", "trattoria", "ristorante", "osteria"],
+  italian: ["italian", "italiano", "trattoria", "ristorante", "osteria", "pasta", "spaghetti", "risotto"],
   french: ["french"],
   mexican: ["mexican", "taco"],
   filipino: ["filipino"],
@@ -42,6 +42,12 @@ const SYNONYMS: Record<string, string[]> = {
 
 /** Words that don't narrow anything down. */
 const FILLER = new Set(["restaurant", "restaurants", "food", "place", "places", "stall", "shop", "best", "good", "the", "a"]);
+
+/** True when the eatery's own name shows the food (stronger than its listed category, which is often wrong). */
+export function nameMatcher(query: string): (name: string) => boolean {
+  const match = foodMatcher(query);
+  return (name) => match(name, "");
+}
 
 export function foodMatcher(query: string): (name: string, category: string) => boolean {
   const words = query.toLowerCase().split(/\s+/).filter((w) => w && !FILLER.has(w));
