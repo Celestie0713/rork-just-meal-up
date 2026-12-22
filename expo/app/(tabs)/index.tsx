@@ -78,15 +78,16 @@ function openGoogleMaps(
   let webFallback: string;
 
   if (hasRealCoords) {
-    // Real surveyed coordinates (OpenStreetMap): drop a pin at the exact spot.
+    // Search the NAME at the exact spot, so Google opens that eatery's own
+    // listing instead of a bare pin or a neighbouring business.
     const { latitude, longitude } = opts!.coords!;
-    const pin = encodeURIComponent(`${latitude},${longitude}(${name})`);
+    const text = encodeURIComponent(name);
+    webFallback = `https://www.google.com/maps/search/${text}/@${latitude},${longitude},18z`;
     url = Platform.select({
-      ios: `comgooglemaps://?q=${encodeURIComponent(`${latitude},${longitude}`)}`,
-      android: `geo:${latitude},${longitude}?q=${pin}&zoom=17`,
-      default: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${latitude},${longitude}`)}`,
+      ios: `comgooglemaps://?q=${text}&center=${latitude},${longitude}&zoom=18`,
+      android: `geo:${latitude},${longitude}?q=${text}`,
+      default: webFallback,
     }) as string;
-    webFallback = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${name} ${latitude},${longitude}`)}`;
   } else {
     // AI-suggested place: search the name near the user so Google resolves the real listing.
     const text = encodeURIComponent([name, opts?.city, opts?.country].filter(Boolean).join(' '));
@@ -299,6 +300,12 @@ export default function SearchScreen() {
       placesSearch.search(query);
     }
   }, [placeSearchQuery, placesSearch]);
+
+  const searchOnGoogleMaps = () => {
+    openGoogleMaps(placeSearchQuery.trim(), {
+      near: liveCoords ? { latitude: liveCoords.latitude, longitude: liveCoords.longitude } : null,
+    });
+  };
 
   const handleUserPress = (user: User) => {
     router.push({ pathname: '/user-profile' as any, params: { userId: user.id } });
@@ -606,6 +613,10 @@ export default function SearchScreen() {
                         ? 'AI search is unavailable right now — only map results are showing.'
                         : null,
                     ].filter(Boolean).join(' ')}
+                    {' '}
+                    <Text style={styles.placesAddButtonText} onPress={searchOnGoogleMaps}>
+                      Search Google Maps
+                    </Text>
                   </Text>
                 ) : undefined
               }
@@ -630,6 +641,10 @@ export default function SearchScreen() {
                   <Text style={styles.placesAddButtonText}>Turn on location</Text>
                 </TouchableOpacity>
               )}
+              <TouchableOpacity style={styles.placesAddButton} onPress={searchOnGoogleMaps} activeOpacity={0.7}>
+                <Map size={16} color={Colors.primary} />
+                <Text style={styles.placesAddButtonText}>Search Google Maps</Text>
+              </TouchableOpacity>
             </View>
           ) : (
             <View style={styles.placesEmpty}>

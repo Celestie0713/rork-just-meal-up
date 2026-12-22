@@ -935,9 +935,9 @@ function placesCacheLoc(userLocation?: UserLocation | null): string {
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 20) / 20;
     const lng = Math.round(userLocation.longitude * 20) / 20;
-    return `v12:${lat},${lng}`;
+    return `v13:${lat},${lng}`;
   }
-  return 'v12:global';
+  return 'v13:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -1051,6 +1051,9 @@ const OVERPASS_ENDPOINTS = [
  * `nameRegex`, only places whose NAME or CUISINE tag matches the regex
  * (case-insensitive) are returned — real dish/brand matches, e.g.
  * "roti|canai" finds actual roti canai stalls near the user. */
+/** Last time every map mirror failed, so thin lists can be explained. */
+let mapFailedAt = 0;
+
 async function searchOverpassFood(
   lat: number,
   lng: number,
@@ -1102,6 +1105,7 @@ out body center 250;`;
     }
   });
   if (!data) {
+    mapFailedAt = Date.now();
     console.log('[Places Overpass] All mirrors failed — continuing without map results');
     return [];
   }
@@ -1141,6 +1145,42 @@ out body center 250;`;
     }
       console.log('[Places Overpass] Map results:', results.length, opts?.nameRegex ? `(matched "${opts.nameRegex}")` : '');
   return results;
+}
+
+/** Words shared by countless eateries — they don't identify one. */
+const GENERIC_NAME_WORDS = new Set([
+  'restaurant', 'restoran', 'cafe', 'café', 'kafe', 'kedai', 'makan', 'kopitiam',
+  'stall', 'house', 'the', 'food', 'court', 'warung', 'gerai', 'corner',
+]);
+
+/** The words that identify a name: "Restoran Ah Fatt (Kajang)" → ah, fatt. */
+function coreNameWords(name: string): string[] {
+  return looseText(name.replace(/\(.*?\)/g, ' '))
+    .split(' ')
+    .filter((w) => w && !GENERIC_NAME_WORDS.has(w));
+}
+
+/** AI models invent plausible eatery names, so a suggestion only counts
+ * when the public map has a place of that name in the area. Returns the MAP
+ * entries (real names and positions), never the AI's own. */
+async function confirmOnMap(
+  suggestions: PlaceResult[],
+  center: UserLocation,
+  radiusKm: number,
+): Promise<PlaceResult[]> {
+  const wanted = suggestions
+    .map((r) => coreNameWords(r.place.name))
+    .filter((words) => words.join('').length >= 4);
+  if (wanted.length === 0) return [];
+  const found = await searchOverpassFood(center.latitude, center.longitude, radiusKm, {
+    nameRegex: wanted.map((words) => words.join('.{0,3}')).join('|'),
+    idPrefix: 'osm-confirmed',
+    scoreBase: 99,
+  });
+  return found.filter((r) => {
+    const have = ` ${coreNameWords(r.place.name).join(' ')} `;
+    return wanted.some((words) => have.includes(` ${words.join(' ')} `));
+  });
 }
 
 const NEARBY_RADIUS_KM = 30;
@@ -1263,6 +1303,8 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
       ? searchOverpassFood(center.latitude, center.longitude, km, { nameRegex, idPrefix: 'osm-named', scoreBase: 99 })
       : Promise.resolve([] as PlaceResult[]);
 
+  const startedAt = Date.now();
+
   // AI request 2 of 2 (one list, up to 20 places) alongside the free map data.
   let aiFailed = false;
   const [aiRes, mapped, nominatim] = await Promise.all([
@@ -1306,8 +1348,13 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
   const within = (list: PlaceResult[], km: number) =>
     list.filter((r) => r.distanceKm !== undefined && r.distanceKm <= km).sort(byDistance);
 
-  const aiPlaces = mapPlaces(aiRes.places, 0);
-  let candidates = prepare([...mapped, ...nominatim, ...aiPlaces]);
+  // The AI's list is only used to find more REAL places on the map.
+  const confirmed = await confirmOnMap(
+    mapPlaces(aiRes.places, 0),
+    center,
+    Math.min(radiusKm, WIDE_RADIUS_KM),
+  );
+  let candidates = prepare([...mapped, ...confirmed, ...nominatim]);
   let final = within(candidates, radiusKm);
   let notice: string | undefined = area ? `Showing results around ${area.label}.` : undefined;
 
@@ -1319,7 +1366,7 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
         .sort(byDistance);
       if (final.length > 0) notice = `No branch within ${NEARBY_RADIUS_KM} km — showing the nearest ones.`;
     } else {
-      candidates = prepare([...(await mapSearch(WIDE_RADIUS_KM)), ...nominatim, ...aiPlaces]);
+      candidates = prepare([...(await mapSearch(WIDE_RADIUS_KM)), ...confirmed, ...nominatim]);
       final = within(candidates, WIDE_RADIUS_KM);
       if (final.length > 0) notice = `Nothing within ${NEARBY_RADIUS_KM} km — showing places up to ${WIDE_RADIUS_KM} km away.`;
     }
@@ -1332,6 +1379,13 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
         : `Nothing found within ${WIDE_RADIUS_KM} km of you.`;
   }
   final = final.slice(0, TARGET_RESULTS);
+  const mapDown = mapFailedAt >= startedAt;
+  if (mapDown) {
+    notice = [
+      final.length > 0 ? notice : undefined,
+      'The free map service is busy, so places are missing. Try again shortly.',
+    ].filter(Boolean).join(' ');
+  }
   console.log('[Places AI Search] Final:', final.length, 'kind:', isBrand ? 'brand' : cls.kind, 'area:', area?.label ?? '(user)', 'farthest km:', Math.round(Math.max(0, ...final.map((r) => r.distanceKm ?? 0))));
 
   const result: PlacesSearchResult = {
@@ -1340,7 +1394,7 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
     totalResults: final.length,
   };
   // Never cache map-only (degraded) lists.
-  if (final.length > 0 && !aiFailed) savePlacesCache(query, cacheLoc, result);
+  if (final.length > 0 && !aiFailed && !mapDown) savePlacesCache(query, cacheLoc, result);
   return result;
 }
 
