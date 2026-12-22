@@ -10,6 +10,7 @@ import { GroupStore, CORS_HEADERS } from "./group-store";
 import { MealUpStore } from "./meal-up-store";
 import { PlacesCacheStore } from "./places-cache-store";
 import { PlacesQuotaStore } from "./places-quota-store";
+import { handleGooglePlaces } from "./places-google";
 
 export { GroupStore, MealUpStore, PlacesCacheStore, PlacesQuotaStore };
 
@@ -405,6 +406,11 @@ export default {
           { status: 502, headers: CORS },
         );
       }
+    }
+
+    // Real eateries from Google Maps (Places API).
+    if (url.pathname === "/places-google") {
+      return handleGooglePlaces(request, env);
     }
 
     // Places AI quota status — GET /places-ai-quota?device=<id>, no count.

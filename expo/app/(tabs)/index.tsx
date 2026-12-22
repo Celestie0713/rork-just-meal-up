@@ -603,7 +603,13 @@ export default function SearchScreen() {
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.placesList}
               ListHeaderComponent={
-                placesSearch.data.notice || placesSearch.data.mapOnly || placesSearch.quotaExceeded ? (
+                <>
+                {placesSearch.data.fromGoogle ? (
+                  <Text style={styles.placesNoticeText}>
+                    {placesSearch.data.results.length} places from Google Maps, nearest first
+                  </Text>
+                ) : null}
+                {placesSearch.data.notice || placesSearch.data.mapOnly || placesSearch.quotaExceeded ? (
                   <Text style={styles.placesNoticeText}>
                     {[
                       placesSearch.data.notice,
@@ -618,7 +624,8 @@ export default function SearchScreen() {
                       Search Google Maps
                     </Text>
                   </Text>
-                ) : undefined
+                ) : null}
+                </>
               }
             />
           ) : placesSearch.data && placesSearch.data.results.length === 0 ? (
@@ -704,6 +711,11 @@ export default function SearchScreen() {
                 style={styles.detailMapsButton}
                 onPress={() => {
                   const p = selectedPlace.place;
+                  // Google results carry the link to their exact listing.
+                  if (p.id.startsWith('g-') && p.googleMapsUrl) {
+                    void Linking.openURL(p.googleMapsUrl);
+                    return;
+                  }
                   openGoogleMaps(p.name, {
                     city: p.city,
                     country: p.country,

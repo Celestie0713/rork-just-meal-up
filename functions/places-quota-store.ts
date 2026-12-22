@@ -31,6 +31,12 @@ type Env = {
 /** Daily per-device cap on AI requests. */
 const DAILY_AI_REQUEST_LIMIT = 120;
 
+/** Google Maps lookups cost AI credits (about US$0.015 each at list price; a
+ * food search uses 8), so they are capped: 500 searches a month in total and
+ * 10 a day per device. */
+const MONTHLY_GOOGLE_LIMIT = 4000;
+const DAILY_GOOGLE_DEVICE_LIMIT = 80;
+
 /** The AI free tier resets at midnight Pacific — use the same day boundary
  * so a paid-gateway switch later lines up naturally. */
 function pacificDayKey(): string {
@@ -54,6 +60,14 @@ export class PlacesQuotaStore extends DurableObject<Env> {
         PRIMARY KEY (device_id, day)
       )
     `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS google_quota (
+        id TEXT NOT NULL,
+        period TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (id, period)
+      )
+    `);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -69,6 +83,10 @@ export class PlacesQuotaStore extends DurableObject<Env> {
         return this.checkAndCount(request);
       }
 
+      if (request.method === "POST" && path === "/places-quota/google") {
+        return this.countGoogle(request);
+      }
+
       return Response.json({ error: "not found" }, { status: 404, headers: CORS_HEADERS });
     } catch (e) {
       console.error("PlacesQuotaStore error:", e);
@@ -77,6 +95,37 @@ export class PlacesQuotaStore extends DurableObject<Env> {
         { status: 500, headers: CORS_HEADERS },
       );
     }
+  }
+
+  /** Reserves a search's Google lookups against the month and the device's day. */
+  private async countGoogle(request: Request): Promise<Response> {
+    const payload = (await request.json().catch(() => ({}))) as { deviceId?: string; lookups?: number };
+    const lookups = Math.min(8, Math.max(1, Math.floor(payload.lookups ?? 1)));
+    const deviceId = (payload.deviceId || "unknown").slice(0, 80);
+    const day = pacificDayKey();
+    const month = day.slice(0, 7);
+    const used = (id: string, period: string): number => {
+      const row = this.ctx.storage.sql
+        .exec<Record<string, unknown>>("SELECT count FROM google_quota WHERE id = ? AND period = ?", id, period)
+        .toArray()[0];
+      return row ? Number(row.count) : 0;
+    };
+    const allowed =
+      used("__month__", month) + lookups <= MONTHLY_GOOGLE_LIMIT &&
+      used(deviceId, day) + lookups <= DAILY_GOOGLE_DEVICE_LIMIT;
+    if (allowed) {
+      for (const [id, period] of [["__month__", month], [deviceId, day]]) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO google_quota (id, period, count) VALUES (?, ?, ?)
+           ON CONFLICT(id, period) DO UPDATE SET count = count + ?`,
+          id,
+          period,
+          lookups,
+          lookups,
+        );
+      }
+    }
+    return Response.json({ allowed }, { headers: CORS_HEADERS });
   }
 
   /** GET /places-quota?device=<id> — current usage without counting. */

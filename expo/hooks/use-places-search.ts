@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import { createGateway, generateObject, type ModelMessage } from 'ai';
 import { z } from 'zod';
 import { BACKEND_URL } from '@/constants/backend';
+import { fetchGooglePlaces, type MapsPlace } from '@/lib/google-places';
 
 // Toolkit v2 gateway — the v1 compat endpoints (/llm/object) were shut down
 // (410 V1_TOOLKIT_DEPRECATED). Calls authenticate with the project's toolkit
@@ -314,6 +315,8 @@ export interface PlacesSearchResult {
   needsLocation?: boolean;
   /** AI was unavailable, so only real map results are listed. */
   mapOnly?: boolean;
+  /** Listings come from Google Maps (must be attributed on screen). */
+  fromGoogle?: boolean;
 }
 
 export interface UserLocation {
@@ -927,73 +930,6 @@ function deduplicatePlaces(results: PlaceResult[], strict = false): PlaceResult[
   return deduped;
 }
 
-const PLACES_CACHE_ENABLED = BACKEND_URL.length > 0;
-
-/** Location part of the cache key: a ~5 km grid, so a cached list can't
- * break the distance rules for someone in another part of the region. */
-function placesCacheLoc(userLocation?: UserLocation | null): string {
-  if (userLocation) {
-    const lat = Math.round(userLocation.latitude * 20) / 20;
-    const lng = Math.round(userLocation.longitude * 20) / 20;
-    return `v13:${lat},${lng}`;
-  }
-  return 'v13:global';
-}
-
-/** Ask the backend for a cached result for this query + location bucket.
- * Returns null on any miss or failure — the AI path runs as normal. */
-async function lookupPlacesCache(query: string, loc: string): Promise<PlacesSearchResult | null> {
-  if (!PLACES_CACHE_ENABLED) return null;
-  try {
-    const res = await fetch(
-      `${BACKEND_URL}/places-cache?q=${encodeURIComponent(query)}&loc=${encodeURIComponent(loc)}`
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      cached: boolean;
-      result?: { results?: PlaceResult[]; totalResults?: number; notice?: string };
-      ageHours?: number;
-    };
-    if (!data.cached || !data.result?.results?.length) return null;
-    console.log(
-      `[Places Cache] HIT q="${query}" loc=${loc} age=${data.ageHours ?? '?'}h results=${data.result.results.length}`
-    );
-    return {
-      results: data.result.results,
-      totalResults: data.result.totalResults ?? data.result.results.length,
-      insufficientCredits: false,
-      quotaExceeded: false,
-      notice: data.result.notice,
-    };
-  } catch (e) {
-    console.log('[Places Cache] lookup failed (continuing with AI):', e);
-    return null;
-  }
-}
-
-/** Fire-and-forget store of a fresh AI result so the next searcher (often
- * the same user) gets it from the cache instead of the gateway. */
-function savePlacesCache(query: string, loc: string, result: PlacesSearchResult): void {
-  if (!PLACES_CACHE_ENABLED) return;
-  fetch(`${BACKEND_URL}/places-cache`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query,
-      loc,
-      result: { results: result.results, totalResults: result.totalResults, notice: result.notice },
-    }),
-  })
-    .then((res) => {
-      if (res.ok) {
-        console.log(`[Places Cache] STORED q="${query}" loc=${loc} results=${result.totalResults}`);
-      } else {
-        console.warn(`[Places Cache] store failed (${res.status})`);
-      }
-    })
-    .catch((e) => console.warn('[Places Cache] store failed (non-fatal):', e));
-}
-
 /** Human label for a distance: metres under 1 km, one-decimal km above. */
 export function formatDistanceKm(d: number): string {
   if (!Number.isFinite(d) || d < 0) return '';
@@ -1237,6 +1173,102 @@ async function geocodeArea(
   return null;
 }
 
+/** What to type into Google: the food without the area or "near me", with
+ * country words turned into their cuisine ("italy" → "italian restaurant"). */
+function googleTextQuery(query: string, areaName: string): string {
+  let q = query.toLowerCase();
+  if (areaName) q = q.split(areaName.toLowerCase()).join(' ');
+  q = q
+    .replace(/\b(near me|nearby|around me|close to me|in my area)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s+(in|at|near|around)$/, '');
+  const words = q.split(' ').map((w) => COUNTRY_CUISINE[w] ?? w);
+  const text = words.join(' ');
+  const cuisines = new Set(Object.values(COUNTRY_CUISINE));
+  if (words.length === 1 && cuisines.has(text)) return `${text} restaurant`;
+  return text || 'restaurant';
+}
+
+function fromGoogle(p: MapsPlace, country: string): PlaceResult {
+  return {
+    place: {
+      id: `g-${p.id}`,
+      name: p.name,
+      address: p.address,
+      city: p.area,
+      country,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      rating: 0,
+      priceLevel: 0,
+      placeType: [],
+      cuisineEmoji: '🍽️',
+      googleMapsUrl: p.url,
+    },
+    // Google requires each listing to be attributed, unaltered.
+    description: 'Google Maps',
+    matchScore: 100,
+  };
+}
+
+/** Real listings from Google Maps, nearest first, under the same distance
+ * rules as the free search. Returns the reason when Google can't answer. */
+async function searchGoogle(opts: {
+  textQuery: string;
+  brand: string | null;
+  center: UserLocation;
+  area: SearchArea | null;
+}): Promise<PlacesSearchResult | 'limit' | 'error'> {
+  const { textQuery, brand, center, area } = opts;
+  const reply = await fetchGooglePlaces({
+    textQuery,
+    latitude: center.latitude,
+    longitude: center.longitude,
+    brand: !!brand,
+    deviceId: await getDeviceId(),
+  });
+  if (reply.status !== 'ok') return reply.status;
+  const all = (reply.places ?? [])
+    .filter((p) => !brand || nameMatchesBrand(p.name, brand))
+    .map((p) => fromGoogle(p, center.country ?? ''))
+    .map((r) => ({ ...r, distanceKm: resultDistanceKm(r, center) ?? undefined }))
+    .sort((a, b) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9));
+  const within = (km: number) => all.filter((r) => r.distanceKm !== undefined && r.distanceKm <= km).slice(0, 40);
+
+  const radiusKm = area ? area.radiusKm : NEARBY_RADIUS_KM;
+  let final = within(radiusKm);
+  let notice = area ? `Showing results around ${area.label}.` : undefined;
+
+  if (final.length === 0 && !area) {
+    // A brand may be further away, but never across the border.
+    final = brand
+      ? within(400).filter((r) => center.country === 'Singapore' || !/singapore/i.test(r.place.address))
+      : within(WIDE_RADIUS_KM);
+    if (final.length > 0) {
+      notice = brand
+        ? `No branch within ${NEARBY_RADIUS_KM} km — showing the nearest ones.`
+        : `Nothing within ${NEARBY_RADIUS_KM} km — showing places up to ${WIDE_RADIUS_KM} km away.`;
+    }
+  }
+  if (final.length === 0) {
+    notice = area
+      ? `No matching places found around ${area.label}.`
+      : brand
+        ? `Couldn't find "${brand}" in ${center.country ?? 'your country'}.`
+        : `Nothing found within ${WIDE_RADIUS_KM} km of you.`;
+  }
+  console.log('[Places Google] Final:', final.length);
+  return {
+    results: final,
+    totalResults: final.length,
+    insufficientCredits: false,
+    quotaExceeded: false,
+    notice,
+    fromGoogle: true,
+  };
+}
+
 async function searchPlacesAI(query: string, userLocation?: UserLocation | null): Promise<PlacesSearchResult> {
   const isQuoted = /^["\u201c\u201d].*["\u201c\u201d]$/.test(query.trim());
   const cleanQuery = isQuoted ? query.trim().replace(/^["\u201c\u201d]|["\u201c\u201d]$/g, '') : query.trim();
@@ -1247,10 +1279,6 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
     quotaExceeded: Date.now() < aiQuotaExhaustedUntil,
     ...extra,
   });
-
-  const cacheLoc = placesCacheLoc(userLocation);
-  const cached = await lookupPlacesCache(query, cacheLoc);
-  if (cached) return cached;
 
   // AI request 1 of 2: what is being asked for, and where.
   let cls: Classification | null = aiBlocked() ? null : await classifyQuery(cleanQuery);
@@ -1287,6 +1315,21 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
     });
   }
   const radiusKm = area ? area.radiusKm : NEARBY_RADIUS_KM;
+
+  let googleNotice: string | undefined;
+  {
+    const google = await searchGoogle({
+      textQuery: isBrand ? officialName : googleTextQuery(cleanQuery, cls.areaName),
+      brand: isBrand ? officialName : null,
+      center,
+      area,
+    });
+    if (typeof google !== 'string') return google;
+    googleNotice =
+      google === 'limit'
+        ? 'The Google Maps search limit is used up for now — showing free map results.'
+        : 'Google Maps search failed — showing free map results.';
+  }
 
   const locationContext = area
     ? `\n\nSearch ONLY in and around ${area.label}${center.country ? `, ${center.country}` : ''} (lat ${center.latitude}, lon ${center.longitude}), within ${Math.round(radiusKm)} km. Give accurate coordinates.`
@@ -1388,13 +1431,13 @@ async function searchPlacesAI(query: string, userLocation?: UserLocation | null)
   }
   console.log('[Places AI Search] Final:', final.length, 'kind:', isBrand ? 'brand' : cls.kind, 'area:', area?.label ?? '(user)', 'farthest km:', Math.round(Math.max(0, ...final.map((r) => r.distanceKm ?? 0))));
 
+  if (googleNotice) notice = [googleNotice, notice].filter(Boolean).join(' ');
+
   const result: PlacesSearchResult = {
     ...empty({ notice, mapOnly: aiFailed }),
     results: final,
     totalResults: final.length,
   };
-  // Never cache map-only (degraded) lists.
-  if (final.length > 0 && !aiFailed && !mapDown) savePlacesCache(query, cacheLoc, result);
   return result;
 }
 
