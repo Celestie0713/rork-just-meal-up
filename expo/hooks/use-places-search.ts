@@ -388,10 +388,12 @@ function mapPlaces(places: any[], baseIndex: number): PlaceResult[] {
       priceLevel: place.priceLevel,
       placeType: place.placeType,
       cuisineEmoji: place.cuisineEmoji || '🍽️',
-      googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([place.name, place.address || place.city, place.country].filter(Boolean).join(' '))}`,
+      googleMapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(place.name + ' ' + place.city + ' ' + place.country)}`,
       closed: place.closed === true || place.closed === 'true' || place.closed === 'yes',
     },
-    description: place.description,
+    description: place.description
+      ? `AI suggestion — ${place.description}`
+      : 'AI suggestion — not yet verified against real map data.',
     matchScore: place.matchScore,
   }));
 }
@@ -903,9 +905,9 @@ function placesCacheLoc(query: string, userLocation?: UserLocation | null): stri
   if (userLocation) {
     const lat = Math.round(userLocation.latitude * 2) / 2;
     const lng = Math.round(userLocation.longitude * 2) / 2;
-    return `v7:${lat},${lng}`;
+    return `v8:${lat},${lng}`;
   }
-  return 'v7:global';
+  return 'v8:global';
 }
 
 /** Ask the backend for a cached result for this query + location bucket.
@@ -1393,15 +1395,24 @@ async function searchPlacesAI(query: string, limit: number = 12, userLocation?: 
       // different state. If the local area came up nearly empty, the
       // well-known-places rescue below keeps the list from being bare.
       const near = final.filter((r) => r.distanceKm !== undefined && r.distanceKm <= NEARBY_RADIUS_KM);
-      // Specialty matches first (nearest first), real-but-generic nearby
-      // fillers after — relevance leads, count follows.
-      const relevantNear = near
-        .filter((r) => r.place.id.startsWith('osm-named-') || isAnyTokenRelevant(r, relevanceTokens))
-        .sort(byDistance);
-      const fillerNear = near
-        .filter((r) => !relevantNear.includes(r))
-        .sort(byDistance);
-      ordered = [...relevantNear, ...fillerNear];
+      // REAL OpenStreetMap results lead — their coordinates are surveyed, so
+      // Google Maps pins them correctly: cuisine/name matches first, then
+      // the nearby real-food fillers, each tier nearest first.
+      const realNear = near
+        .filter((r) => r.place.id.startsWith('osm-'))
+        .sort((a, b) => {
+          const aNamed = a.place.id.startsWith('osm-named-') ? 0 : 1;
+          const bNamed = b.place.id.startsWith('osm-named-') ? 0 : 1;
+          return aNamed - bNamed || (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9);
+        });
+      // AI suggestions that survived dedupe (no real place matched them)
+      // follow, best-guess first, capped — unverifiable entries must never
+      // flood the list.
+      const aiNear = near
+        .filter((r) => !r.place.id.startsWith('osm-'))
+        .sort(byScore)
+        .slice(0, 12);
+      ordered = [...realNear, ...aiNear];
       if (ordered.length < 5) {
         const rescue = final
           .filter((r) => !ordered.includes(r))
